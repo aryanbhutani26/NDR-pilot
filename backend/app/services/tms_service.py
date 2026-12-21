@@ -1,10 +1,10 @@
-import random
-import time
-import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
+import random
+import time
 from typing import Any
+import uuid
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -65,6 +65,39 @@ class OperationExecutionResult:
     operation: TmsOperation
     result: TMSOperationResult | None = None
     error: str | None = None
+
+
+def _address_fingerprint(line1: str, landmark: str | None, pincode: str) -> str:
+    canonical = f"{line1.strip().lower()}|{(landmark or '').strip().lower()}|{pincode.strip()}"
+    return hash_secret(canonical)
+
+
+def _snapshot_local_shipment(shipment: Shipment) -> dict[str, Any]:
+    return {
+        "status": shipment.current_status.value,
+        "reattempt_date": str(shipment.reattempt_date) if shipment.reattempt_date else None,
+        "reattempt_slot": shipment.reattempt_slot,
+        "address_pincode": shipment.address_pincode,
+        "address_fingerprint": _address_fingerprint(
+            shipment.address_line1, shipment.address_landmark, shipment.address_pincode
+        ),
+        "payment_link_url": shipment.payment_link_url,
+        "opted_out": shipment.opted_out,
+    }
+
+
+def _snapshot_remote_shipment(remote: ShipmentDTO) -> dict[str, Any]:
+    return {
+        "status": remote.status,
+        "reattempt_date": str(remote.reattempt_date) if remote.reattempt_date else None,
+        "reattempt_slot": remote.reattempt_slot,
+        "address_pincode": remote.address.pincode,
+        "address_fingerprint": _address_fingerprint(
+            remote.address.line1, remote.address.landmark, remote.address.pincode
+        ),
+        "payment_link_url": remote.payment_link_url,
+        "opted_out": remote.opted_out,
+    }
 
 
 class ReliableTMSService:
@@ -170,52 +203,66 @@ class ReliableTMSService:
         shipment = db.scalar(select(Shipment).where(Shipment.awb == dto.awb))
         upserted_ship = False
         if shipment is None:
-            shipment = Shipment(
-                awb=dto.awb,
-                brand=dto.brand,
-                payment_mode=dto.payment_mode,
-                cod_amount=dto.cod_amount,
-                customer_name=dto.customer.name,
-                customer_phone=dto.customer.phone,
-                customer_phone_hash=hash_secret(dto.customer.phone),
-                customer_phone_masked=mask_phone(dto.customer.phone),
-                preferred_language=dto.customer.preferred_language,
-                address_line1=dto.address.line1,
-                address_landmark=dto.address.landmark,
-                address_city=dto.address.city,
-                address_pincode=dto.address.pincode,
-                items=[item.model_dump() for item in dto.items],
-                current_status=ShipmentStatus.NDR_OPEN,
-            )
-            db.add(shipment)
-            db.flush()
-            upserted_ship = True
+            try:
+                with db.begin_nested():
+                    shipment = Shipment(
+                        awb=dto.awb,
+                        brand=dto.brand,
+                        payment_mode=dto.payment_mode,
+                        cod_amount=dto.cod_amount,
+                        customer_name=dto.customer.name,
+                        customer_phone=dto.customer.phone,
+                        customer_phone_hash=hash_secret(dto.customer.phone),
+                        customer_phone_masked=mask_phone(dto.customer.phone),
+                        preferred_language=dto.customer.preferred_language,
+                        address_line1=dto.address.line1,
+                        address_landmark=dto.address.landmark,
+                        address_city=dto.address.city,
+                        address_pincode=dto.address.pincode,
+                        items=[item.model_dump() for item in dto.items],
+                        current_status=ShipmentStatus.NDR_OPEN,
+                    )
+                    db.add(shipment)
+                    db.flush()
+                upserted_ship = True
+            except IntegrityError:
+                shipment = db.scalar(select(Shipment).where(Shipment.awb == dto.awb))
+                if shipment is None:
+                    raise
 
         existing_event = db.scalar(select(NdrEvent).where(NdrEvent.ndr_id == dto.ndr_id))
         if existing_event is not None:
             return False, upserted_ship
 
-        ndr_event = NdrEvent(
-            ndr_id=dto.ndr_id,
-            shipment_id=shipment.id,
-            awb=dto.awb,
-            reason_code=NdrReasonCode(dto.reason_code),
-            courier_remark=dto.courier_remark,
-            attempt_no=dto.attempt_no,
-            attempted_at=dto.attempted_at,
-        )
-        db.add(ndr_event)
-        db.add(
-            ShipmentTimelineEvent(
-                shipment_id=shipment.id,
-                awb=dto.awb,
-                event_type="NDR_INGESTED",
-                actor=TimelineActor.TMS,
-                summary=f"NDR {dto.ndr_id} ingested ({dto.reason_code}, attempt #{dto.attempt_no})",
-                metadata_json={"ndr_id": dto.ndr_id, "reason_code": dto.reason_code},
-            )
-        )
-        return True, upserted_ship
+        try:
+            with db.begin_nested():
+                ndr_event = NdrEvent(
+                    ndr_id=dto.ndr_id,
+                    shipment_id=shipment.id,
+                    awb=dto.awb,
+                    reason_code=NdrReasonCode(dto.reason_code),
+                    courier_remark=dto.courier_remark,
+                    attempt_no=dto.attempt_no,
+                    attempted_at=dto.attempted_at,
+                )
+                db.add(ndr_event)
+                db.add(
+                    ShipmentTimelineEvent(
+                        shipment_id=shipment.id,
+                        awb=dto.awb,
+                        event_type="NDR_INGESTED",
+                        actor=TimelineActor.TMS,
+                        summary=(
+                            f"NDR {dto.ndr_id} ingested ({dto.reason_code}, "
+                            f"attempt #{dto.attempt_no})"
+                        ),
+                        metadata_json={"ndr_id": dto.ndr_id, "reason_code": dto.reason_code},
+                    )
+                )
+                db.flush()
+            return True, upserted_ship
+        except IntegrityError:
+            return False, upserted_ship
 
     def check_pincode(self, api_key: str, pincode: str) -> PincodeCheckDTO:
         return self._call_with_retry(
@@ -244,6 +291,7 @@ class ReliableTMSService:
             op_type=TmsOperationType.SCHEDULE_REATTEMPT,
             idempotency_key=idempotency_key,
             request_payload=req.model_dump(mode="json"),
+            target_fingerprint="",
             conversation_id=conversation_id,
             call_fn=lambda: self._adapter.schedule_reattempt(api_key, req, idempotency_key),
         )
@@ -270,6 +318,7 @@ class ReliableTMSService:
             op_type=TmsOperationType.UPDATE_ADDRESS,
             idempotency_key=idempotency_key,
             request_payload=req.model_dump(mode="json"),
+            target_fingerprint=_address_fingerprint(line1, landmark, pincode),
             conversation_id=conversation_id,
             call_fn=lambda: self._adapter.update_address(api_key, req, idempotency_key),
         )
@@ -291,6 +340,7 @@ class ReliableTMSService:
             op_type=TmsOperationType.CREATE_PAYMENT_LINK,
             idempotency_key=idempotency_key,
             request_payload=req.model_dump(mode="json"),
+            target_fingerprint="",
             conversation_id=conversation_id,
             call_fn=lambda: self._adapter.create_payment_link(api_key, req, idempotency_key),
         )
@@ -312,6 +362,7 @@ class ReliableTMSService:
             op_type=TmsOperationType.MARK_RTO,
             idempotency_key=idempotency_key,
             request_payload=req.model_dump(mode="json"),
+            target_fingerprint="",
             conversation_id=conversation_id,
             call_fn=lambda: self._adapter.mark_rto(api_key, req, idempotency_key),
         )
@@ -333,9 +384,34 @@ class ReliableTMSService:
             op_type=TmsOperationType.OPT_OUT,
             idempotency_key=idempotency_key,
             request_payload=req.model_dump(mode="json"),
+            target_fingerprint="",
             conversation_id=conversation_id,
             call_fn=lambda: self._adapter.opt_out(api_key, req, idempotency_key),
         )
+
+    def _validate_business_eligibility(
+        self, shipment: Shipment, op_type: TmsOperationType
+    ) -> None:
+        if shipment.opted_out and op_type != TmsOperationType.OPT_OUT:
+            raise TMSValidationError(f"Shipment {shipment.awb} has opted out of outreach")
+        if shipment.current_status == ShipmentStatus.DELIVERED_RESCUED:
+            raise TMSDuplicateOperationError(f"Shipment {shipment.awb} is already delivered")
+        if op_type == TmsOperationType.SCHEDULE_REATTEMPT:
+            if shipment.current_status in (
+                ShipmentStatus.REATTEMPT_SCHEDULED,
+                ShipmentStatus.RTO_CONFIRMED,
+            ):
+                raise TMSDuplicateOperationError(
+                    f"Duplicate {op_type.value} prevented for shipment {shipment.awb}"
+                )
+        elif op_type == TmsOperationType.MARK_RTO:
+            if shipment.current_status == ShipmentStatus.RTO_CONFIRMED:
+                raise TMSDuplicateOperationError(f"RTO already confirmed for {shipment.awb}")
+        elif op_type == TmsOperationType.CREATE_PAYMENT_LINK:
+            if shipment.payment_link_url:
+                raise TMSDuplicateOperationError(
+                    f"Payment link already issued for {shipment.awb}"
+                )
 
     def _execute_operation(
         self,
@@ -345,10 +421,12 @@ class ReliableTMSService:
         op_type: TmsOperationType,
         idempotency_key: str,
         request_payload: dict[str, Any],
+        target_fingerprint: str,
         conversation_id: uuid.UUID | None,
         call_fn: Callable[[], TMSOperationResult],
     ) -> OperationExecutionResult:
-        shipment = db.scalar(select(Shipment).where(Shipment.awb == awb))
+        # Row-level lock on shipment serializes concurrent writes on the same AWB
+        shipment = db.scalar(select(Shipment).where(Shipment.awb == awb).with_for_update())
         if shipment is None:
             raise ValueError(f"Shipment {awb} not found in local database")
 
@@ -372,8 +450,7 @@ class ReliableTMSService:
             if existing.status == TmsOperationStatus.AMBIGUOUS:
                 return self.reconcile_operation(db, existing, api_key)
 
-        # Prevent conflicting duplicate active/verified operations on the same shipment/type
-        conflicting = db.scalar(
+        in_flight = db.scalar(
             select(TmsOperation).where(
                 TmsOperation.shipment_id == shipment.id,
                 TmsOperation.operation_type == op_type,
@@ -382,18 +459,26 @@ class ReliableTMSService:
                         TmsOperationStatus.PENDING,
                         TmsOperationStatus.IN_FLIGHT,
                         TmsOperationStatus.AMBIGUOUS,
-                        TmsOperationStatus.VERIFIED,
                     ]
                 ),
                 TmsOperation.idempotency_key != idempotency_key,
             )
         )
-        if conflicting is not None:
+        if in_flight is not None:
             raise TMSDuplicateOperationError(
-                f"Duplicate {op_type.value} prevented for shipment {awb}"
+                f"In-flight or ambiguous {op_type.value} already active for {awb}"
             )
 
+        self._validate_business_eligibility(shipment, op_type)
+
+        pre_state = _snapshot_local_shipment(shipment)
+        if target_fingerprint:
+            pre_state["target_address_fingerprint"] = target_fingerprint
+
         sanitized_payload = sanitize_dict(request_payload)
+        if target_fingerprint:
+            sanitized_payload["address_fingerprint"] = target_fingerprint
+
         if existing is None:
             op = TmsOperation(
                 idempotency_key=idempotency_key,
@@ -402,6 +487,7 @@ class ReliableTMSService:
                 conversation_id=conversation_id,
                 operation_type=op_type,
                 request_payload=sanitized_payload,
+                pre_state=pre_state,
                 status=TmsOperationStatus.IN_FLIGHT,
                 attempt_count=1,
             )
@@ -410,12 +496,32 @@ class ReliableTMSService:
                 db.flush()
             except IntegrityError as exc:
                 db.rollback()
+                raced = db.scalar(
+                    select(TmsOperation).where(TmsOperation.idempotency_key == idempotency_key)
+                )
+                if raced is not None:
+                    if raced.status == TmsOperationStatus.VERIFIED:
+                        cached = (
+                            TMSOperationResult.model_validate(raced.response_payload)
+                            if raced.response_payload
+                            else None
+                        )
+                        return OperationExecutionResult(
+                            verified=True,
+                            replayed=True,
+                            requires_human_review=False,
+                            operation=raced,
+                            result=cached,
+                        )
+                    if raced.status == TmsOperationStatus.AMBIGUOUS:
+                        return self.reconcile_operation(db, raced, api_key)
                 raise TMSDuplicateOperationError(
-                    f"Concurrent duplicate {op_type.value} prevented for shipment {awb}"
+                    f"Concurrent {op_type.value} prevented for shipment {awb}"
                 ) from exc
         else:
             op = existing
             op.status = TmsOperationStatus.IN_FLIGHT
+            op.pre_state = pre_state
             op.attempt_count += 1
             db.flush()
 
@@ -479,7 +585,14 @@ class ReliableTMSService:
     def reconcile_operation(
         self, db: Session, op: TmsOperation, api_key: str
     ) -> OperationExecutionResult:
-        """Reconcile an AMBIGUOUS write using authoritative TMS shipment state first."""
+        """Reconcile an AMBIGUOUS write conservatively without creating duplicate keys.
+
+        1. If the adapter explicitly supports `lookup_operation(api_key, idempotency_key)`,
+           an exact match confirms this operation applied.
+        2. Otherwise, compare authoritative `get_shipment(awb)` state against `op.pre_state`:
+           matching target state only verifies the write if a genuine transition occurred
+           from `pre_state`. Stale matching or unchanged states remain AMBIGUOUS.
+        """
         shipment = db.get(Shipment, op.shipment_id)
         if shipment is None:
             raise ValueError(f"Shipment {op.awb} missing for reconciliation")
@@ -487,7 +600,6 @@ class ReliableTMSService:
         remote: ShipmentDTO = self._call_with_retry(
             api_key, lambda: self._adapter.get_shipment(api_key, op.awb)
         )
-        applied = self._shipment_reflects_operation(remote, op)
 
         lookup_res: TMSOperationResult | None = None
         lookup_fn = getattr(self._adapter, "lookup_operation", None)
@@ -496,7 +608,12 @@ class ReliableTMSService:
                 api_key, lambda: lookup_fn(api_key, op.idempotency_key)
             )
 
-        if applied:
+        proven_by_lookup = (
+            lookup_res is not None and lookup_res.idempotency_key == op.idempotency_key
+        )
+        proven_by_transition = self._shipment_transitioned_to_target(remote, op)
+
+        if proven_by_lookup or proven_by_transition:
             reconciled_res = lookup_res or self._synthesized_result_from_shipment(remote, op)
             reconciled_raw = {
                 "line1": remote.address.line1,
@@ -514,34 +631,81 @@ class ReliableTMSService:
                 result=reconciled_res,
             )
 
-        # Authoritative state confirms write did NOT apply; do not auto-create duplicate keys
+        db.add(
+            ShipmentTimelineEvent(
+                shipment_id=shipment.id,
+                awb=op.awb,
+                conversation_id=op.conversation_id,
+                event_type="TMS_OP_RECONCILIATION_INCONCLUSIVE",
+                actor=TimelineActor.SYSTEM,
+                summary=f"{op.operation_type.value} remains AMBIGUOUS; requires verification",
+                metadata_json={"operation_id": str(op.id)},
+            )
+        )
+        db.commit()
         return OperationExecutionResult(
             verified=False,
             replayed=False,
             requires_human_review=True,
             operation=op,
             result=None,
-            error="Write outcome unconfirmed on TMS; escalated for safe verification",
+            error="Write outcome inconclusive on TMS; kept AMBIGUOUS for safe review",
         )
 
-    def _shipment_reflects_operation(self, remote: ShipmentDTO, op: TmsOperation) -> bool:
+    def _shipment_transitioned_to_target(self, remote: ShipmentDTO, op: TmsOperation) -> bool:
+        pre = op.pre_state or {}
+        after = _snapshot_remote_shipment(remote)
+
         if op.operation_type == TmsOperationType.SCHEDULE_REATTEMPT:
-            req_date = op.request_payload.get("scheduled_date")
+            req_date = str(op.request_payload.get("scheduled_date"))
             req_slot = op.request_payload.get("slot")
-            return (
-                remote.status == "REATTEMPT_SCHEDULED"
-                and (str(remote.reattempt_date) == str(req_date))
-                and remote.reattempt_slot == req_slot
+            matches_target = (
+                after["status"] == "REATTEMPT_SCHEDULED"
+                and after["reattempt_date"] == req_date
+                and after["reattempt_slot"] == req_slot
             )
+            if not matches_target:
+                return False
+            was_already_same = (
+                pre.get("status") == "REATTEMPT_SCHEDULED"
+                and pre.get("reattempt_date") == req_date
+                and pre.get("reattempt_slot") == req_slot
+            )
+            return not was_already_same
+
         if op.operation_type == TmsOperationType.UPDATE_ADDRESS:
             req_pin = op.request_payload.get("pincode")
-            return remote.status == "ADDRESS_UPDATED" and remote.address.pincode == req_pin
+            target_fp = op.pre_state.get("target_address_fingerprint") or op.request_payload.get(
+                "address_fingerprint"
+            )
+            matches_target = after["status"] == "ADDRESS_UPDATED" and after["address_pincode"] == req_pin
+            if target_fp:
+                matches_target = matches_target and after["address_fingerprint"] == target_fp
+            if not matches_target:
+                return False
+            was_already_same = (
+                pre.get("status") == "ADDRESS_UPDATED"
+                and pre.get("address_fingerprint") == after["address_fingerprint"]
+            )
+            return not was_already_same
+
         if op.operation_type == TmsOperationType.CREATE_PAYMENT_LINK:
-            return remote.status == "PREPAID_LINK_SENT" and bool(remote.payment_link_url)
+            return (
+                after["status"] == "PREPAID_LINK_SENT"
+                and bool(after["payment_link_url"])
+                and not pre.get("payment_link_url")
+            )
+
         if op.operation_type == TmsOperationType.MARK_RTO:
-            return remote.status == "RTO_CONFIRMED"
+            return after["status"] == "RTO_CONFIRMED" and pre.get("status") != "RTO_CONFIRMED"
+
         if op.operation_type == TmsOperationType.OPT_OUT:
-            return remote.opted_out is True and remote.status == "OPTED_OUT"
+            return (
+                after["opted_out"] is True
+                and after["status"] == "OPTED_OUT"
+                and pre.get("opted_out") is not True
+            )
+
         return False
 
     def _synthesized_result_from_shipment(
