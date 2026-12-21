@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.core.clock import Clock, SystemClock
 from app.core.logging import get_logger
-from app.core.pii import hash_secret, mask_phone, sanitize_dict
+from app.core.pii import hash_secret, mask_phone, sanitize_dict, sanitize_exception_message
 from app.integrations.tms.base import (
     AddressUpdateRequest,
     NDREventDTO,
@@ -542,7 +542,7 @@ class ReliableTMSService:
             tms_res: TMSOperationResult = self._call_with_retry(api_key, call_fn)
         except TMSAmbiguousWriteError as exc:
             op.status = TmsOperationStatus.AMBIGUOUS
-            op.last_error = str(exc)
+            op.last_error = sanitize_exception_message(exc)
             db.add(
                 ShipmentTimelineEvent(
                     shipment_id=shipment.id,
@@ -558,7 +558,7 @@ class ReliableTMSService:
             return self.reconcile_operation(db, op, api_key)
         except TMSError as exc:
             op.status = TmsOperationStatus.FAILED
-            op.last_error = str(exc)
+            op.last_error = sanitize_exception_message(exc)
             db.add(
                 ShipmentTimelineEvent(
                     shipment_id=shipment.id,

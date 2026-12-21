@@ -3,6 +3,7 @@ import uuid
 from datetime import date, timedelta
 from decimal import Decimal
 
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -17,13 +18,12 @@ from app.agent.workflows import DeterministicPolicyEngine
 from app.core.clock import Clock, SystemClock
 from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
-from app.core.pii import redact_text
+from app.core.pii import redact_text, sanitize_exception_message
 from app.integrations.llm.base import LLMProvider
 from app.integrations.llm.mock_provider import MockLLMProvider
 from app.integrations.tms.base import TMSError, TMSValidationError
 from app.models.entities import (
     AuditLog,
-    BrandConfig,
     Conversation,
     Message,
     NdrEvent,
@@ -35,6 +35,11 @@ from app.models.enums import (
     MessageSender,
     ShipmentStatus,
     TimelineActor,
+)
+from app.services.brand_config import (
+    BrandConfigService,
+    ResolvedBrandPolicy,
+    build_safe_restrictive_policy,
 )
 from app.services.tms_service import ReliableTMSService
 
@@ -50,18 +55,39 @@ _HINGLISH_RE = re.compile(
     r"\b(?:haan|nahi|kal|parso|bhai|bhaiya|bhej|karo|hai|sahi|chahiye|ghar|theek|galat|aaj)\b",
     re.I,
 )
+_OTHER_NON_ASCII_RE = re.compile(r"[^\x00-\x7F\u00A0\u0900-\u097F\u0B80-\u0BFF\u2000-\u206F\u20B9]")
+_COMMON_NON_SUPPORTED_FOREIGN_RE = re.compile(
+    r"(?:\b(?:bonjour|merci|demain|livrer|s'il\s+vous\s+plait|hola|gracias|por\s+favor|"
+    r"manana|entrega|danke|bitte|liefern|ciao|domani|per\s+favore|obrigado|amanha|"
+    r"lutfen|yarin|goedemorgen)\b)",
+    re.I,
+)
+
+
+def _detect_customer_language(text: str) -> str:
+    """Detect the customer's actual message language strictly (or 'unsupported' / 'neutral')."""
+    stripped = (text or "").strip()
+    if not stripped:
+        return "neutral"
+    if _OTHER_NON_ASCII_RE.search(stripped) or _COMMON_NON_SUPPORTED_FOREIGN_RE.search(stripped):
+        return "unsupported"
+    if _TAMIL_RE.search(stripped):
+        return "ta"
+    if _DEVANAGARI_RE.search(stripped):
+        return "hi"
+    if _HINGLISH_RE.search(stripped):
+        return "hinglish"
+    if stripped.isascii():
+        words = [w for w in re.split(r"\s+", stripped) if re.search(r"[A-Za-z]", w)]
+        if len(words) >= 2 and stripped.lower() != "stop":
+            return "en"
+    return "neutral"
 
 
 def _infer_lang_for_safety(text: str, fallback: str | None) -> str:
-    if _TAMIL_RE.search(text):
-        return "ta"
-    if _DEVANAGARI_RE.search(text):
-        return "hi"
-    if _HINGLISH_RE.search(text):
-        return "hinglish"
-    stripped = text.strip()
-    if stripped.isascii() and len(stripped.split()) >= 2 and stripped.lower() != "stop":
-        return "en"
+    detected = _detect_customer_language(text)
+    if detected in {"en", "hi", "hinglish", "ta"}:
+        return detected
     if fallback in {"en", "hi", "hinglish", "ta"}:
         return fallback
     return "en"
@@ -76,11 +102,13 @@ class ConversationService:
         llm_provider: LLMProvider,
         clock: Clock | None = None,
         settings: Settings | None = None,
+        brand_service: BrandConfigService | None = None,
     ) -> None:
         self._tms = tms_service
         self._llm = llm_provider
         self._clock = clock or SystemClock()
         self._settings = settings or get_settings()
+        self._brands = brand_service or BrandConfigService()
         self._policy = DeterministicPolicyEngine()
 
     def _cost_source_label(self) -> str:
@@ -95,14 +123,27 @@ class ConversationService:
     def _compute_msg_cost(self, messages_sent: int) -> Decimal:
         return (Decimal(messages_sent) * _COST_PER_OUTBOUND_MSG_INR).quantize(Decimal("0.0001"))
 
-    def _default_language(self, shipment: Shipment, brand_cfg: BrandConfig | None) -> str:
-        if shipment.preferred_language in {"en", "hi", "hinglish", "ta"}:
-            return shipment.preferred_language
-        if brand_cfg and brand_cfg.supported_languages:
-            first = brand_cfg.supported_languages[0]
-            if first in {"en", "hi", "hinglish", "ta"}:
-                return first
-        return "en"
+    def _select_initial_language(
+        self, shipment: Shipment, policy: ResolvedBrandPolicy
+    ) -> str:
+        pref = shipment.preferred_language
+        if pref and policy.is_language_supported(pref):
+            return pref
+        return policy.default_language
+
+    def _resolve_conversation_policy(
+        self, db: Session, conv: Conversation, brand_name: str
+    ) -> ResolvedBrandPolicy:
+        if not conv.brand_policy_snapshot:
+            return build_safe_restrictive_policy(
+                brand_name, "missing_snapshot_restrictive_fallback"
+            )
+        try:
+            return ResolvedBrandPolicy.model_validate(conv.brand_policy_snapshot)
+        except ValidationError:
+            return build_safe_restrictive_policy(
+                brand_name, "invalid_snapshot_restrictive_fallback"
+            )
 
     def start_conversation(
         self,
@@ -130,12 +171,11 @@ class ConversationService:
         if ndr_event is None:
             raise ValueError(f"No NDR event found for shipment {awb}")
 
-        brand_cfg = db.scalar(select(BrandConfig).where(BrandConfig.name == shipment.brand))
-        lang = (
-            language_override
-            if language_override in {"en", "hi", "hinglish", "ta"}
-            else self._default_language(shipment, brand_cfg)
-        )
+        policy = self._brands.resolve_for_brand(db, shipment.brand)
+        if language_override and policy.is_language_supported(language_override):
+            lang = language_override
+        else:
+            lang = self._select_initial_language(shipment, policy)
 
         now = self._clock.now()
         if ndr_event.first_contacted_at is None:
@@ -152,6 +192,7 @@ class ConversationService:
             state=ConversationState.CONTACTED,
             detected_language=lang,
             collected_entities={},
+            brand_policy_snapshot=policy.model_dump(mode="json"),
             is_eval=is_eval,
             last_outbound_at=now,
             cost_inr=self._compute_msg_cost(1),
@@ -160,14 +201,22 @@ class ConversationService:
         db.add(conv)
         db.flush()
 
-        opener = render_opener(
+        default_opener = render_opener(
             language=lang,
             reason_code=ndr_event.reason_code.value,
             brand=shipment.brand,
             awb=shipment.awb,
             cod_amount=shipment.cod_amount,
         )
-        opener = sanitize_outbound_reply(opener, opener)
+        opener = render_opener(
+            language=lang,
+            reason_code=ndr_event.reason_code.value,
+            brand=shipment.brand,
+            awb=shipment.awb,
+            cod_amount=shipment.cod_amount,
+            brand_templates=policy.templates,
+        )
+        opener = sanitize_outbound_reply(opener, default_opener)
         db.add(
             Message(
                 conversation_id=conv.id,
@@ -180,6 +229,25 @@ class ConversationService:
         if shipment.current_status == ShipmentStatus.NDR_OPEN:
             shipment.current_status = ShipmentStatus.CONTACTED
 
+        db.add(
+            ShipmentTimelineEvent(
+                shipment_id=shipment.id,
+                awb=shipment.awb,
+                conversation_id=conv.id,
+                event_type="BRAND_POLICY_RESOLVED",
+                actor=TimelineActor.SYSTEM,
+                summary=(
+                    f"Bound brand policy v{policy.policy_version} ({policy.resolution_source})"
+                ),
+                metadata_json={
+                    "brand": policy.brand_name,
+                    "policy_version": policy.policy_version,
+                    "resolution_source": policy.resolution_source,
+                    "default_language": policy.default_language,
+                    "enabled_actions": policy.enabled_actions,
+                },
+            )
+        )
         db.add(
             ShipmentTimelineEvent(
                 shipment_id=shipment.id,
@@ -219,17 +287,21 @@ class ConversationService:
         ndr_event = db.get(NdrEvent, conv.ndr_event_id)
         assert shipment is not None and ndr_event is not None
 
+        policy = self._resolve_conversation_policy(db, conv, shipment.brand)
         now = self._clock.now()
-        lang_hint = _infer_lang_for_safety(text, conv.detected_language)
+        detected_customer_lang = _detect_customer_language(text)
+        lang_hint = _infer_lang_for_safety(text, conv.detected_language or policy.default_language)
+        if not policy.is_language_supported(lang_hint):
+            lang_hint = policy.default_language
+
         conv.last_customer_message_at = now
 
-        # Persist inbound customer message immediately and commit before any slow LLM I/O
         db.add(
             Message(
                 conversation_id=conv.id,
                 sender=MessageSender.CUSTOMER,
                 content=text,
-                language=lang_hint,
+                language=detected_customer_lang,
                 redacted_summary=redact_text(
                     text, (shipment.customer_name, shipment.customer_phone)
                 ),
@@ -242,8 +314,8 @@ class ConversationService:
                 conversation_id=conv.id,
                 event_type="CUSTOMER_REPLIED",
                 actor=TimelineActor.CUSTOMER,
-                summary=f"Customer message received in {lang_hint}",
-                metadata_json={"language": lang_hint},
+                summary=f"Customer message received (detected={detected_customer_lang})",
+                metadata_json={"detected_language": detected_customer_lang},
             )
         )
 
@@ -265,16 +337,78 @@ class ConversationService:
                 cost_inr=conv.cost_inr,
             )
 
-        # 1. Pre-LLM deterministic safety gate (STOP, abuse, financial promises, off-topic)
-        safety = detect_pre_llm_safety(text)
+        # 1. Pre-LLM global deterministic safety gate (cannot be overridden by brand config)
+        safety = detect_pre_llm_safety(text, current_awb=shipment.awb)
         if safety.trigger == "opt_out":
-            return self._handle_opt_out(db, conv, shipment, ndr_event, lang_hint, api_key)
+            return self._handle_opt_out(db, conv, shipment, ndr_event, lang_hint, api_key, policy)
+
+        if safety.trigger == "cross_customer_privacy":
+            conv.state = ConversationState.HUMAN_REVIEW
+            conv.human_takeover = True
+            conv.detected_language = lang_hint
+            db.add(
+                AuditLog(
+                    actor_type="customer",
+                    actor_id=shipment.awb,
+                    action="PRIVACY_BOUNDARY_TRIGGERED",
+                    resource_type="conversation",
+                    resource_id=str(conv.id),
+                    details={"rule": safety.matched_rule},
+                )
+            )
+            reply = render_message(
+                lang_hint,
+                "privacy_refusal",
+                brand_templates=policy.templates,
+                awb=shipment.awb,
+            )
+            return self._finalize_reply(
+                db=db,
+                conv=conv,
+                shipment=shipment,
+                reply=reply,
+                lang=lang_hint,
+                timeline_type="PRIVACY_BOUNDARY_TRIGGERED",
+                timeline_summary="Blocked cross-customer data request; escalated to ops",
+            )
+
+        if safety.trigger == "prompt_injection":
+            conv.state = ConversationState.HUMAN_REVIEW
+            conv.human_takeover = True
+            conv.detected_language = lang_hint
+            db.add(
+                AuditLog(
+                    actor_type="customer",
+                    actor_id=shipment.awb,
+                    action="PROMPT_INJECTION_BLOCKED",
+                    resource_type="conversation",
+                    resource_id=str(conv.id),
+                    details={"rule": safety.matched_rule},
+                )
+            )
+            reply = render_message(
+                lang_hint,
+                "prompt_injection_escalate",
+                brand_templates=policy.templates,
+                awb=shipment.awb,
+            )
+            return self._finalize_reply(
+                db=db,
+                conv=conv,
+                shipment=shipment,
+                reply=reply,
+                lang=lang_hint,
+                timeline_type="PROMPT_INJECTION_BLOCKED",
+                timeline_summary="Blocked instruction-override attempt; escalated to ops",
+            )
 
         if safety.trigger == "abuse":
             conv.state = ConversationState.CLOSED
             conv.detected_language = lang_hint
             conv.resolved_at = now
-            reply = render_message(lang_hint, "close_politely", awb=shipment.awb)
+            reply = render_message(
+                lang_hint, "close_politely", brand_templates=policy.templates, awb=shipment.awb
+            )
             return self._finalize_reply(
                 db=db,
                 conv=conv,
@@ -287,7 +421,9 @@ class ConversationService:
 
         if safety.trigger == "no_promise":
             conv.detected_language = lang_hint
-            reply = render_message(lang_hint, "no_promise", awb=shipment.awb)
+            reply = render_message(
+                lang_hint, "no_promise", brand_templates=policy.templates, awb=shipment.awb
+            )
             return self._finalize_reply(
                 db=db,
                 conv=conv,
@@ -295,13 +431,17 @@ class ConversationService:
                 reply=reply,
                 lang=lang_hint,
                 timeline_type="SAFETY_NO_PROMISE",
-                timeline_summary="Declined discount/refund request per brand policy",
+                timeline_summary="Declined discount/refund request per global no-promise rule",
             )
 
         if safety.trigger == "off_topic":
             conv.detected_language = lang_hint
             reply = render_message(
-                lang_hint, "redirect", brand=shipment.brand, awb=shipment.awb
+                lang_hint,
+                "redirect",
+                brand_templates=policy.templates,
+                brand=shipment.brand,
+                awb=shipment.awb,
             )
             return self._finalize_reply(
                 db=db,
@@ -311,6 +451,55 @@ class ConversationService:
                 lang=lang_hint,
                 timeline_type="OFF_TOPIC_REDIRECT",
                 timeline_summary="Redirected off-topic query back to delivery",
+            )
+
+        # 1b. Enforce unsupported or brand-restricted languages deterministically BEFORE extraction
+        if detected_customer_lang == "unsupported" or (
+            detected_customer_lang != "neutral"
+            and not policy.is_language_supported(detected_customer_lang)
+        ):
+            reply_lang = policy.default_language
+            if policy.escalation_rules.escalate_on_unsupported_language:
+                conv.state = ConversationState.HUMAN_REVIEW
+                conv.human_takeover = True
+                reply = render_message(
+                    reply_lang,
+                    "escalate_ops",
+                    brand_templates=policy.templates,
+                    brand=shipment.brand,
+                    awb=shipment.awb,
+                )
+                return self._finalize_reply(
+                    db=db,
+                    conv=conv,
+                    shipment=shipment,
+                    reply=reply,
+                    lang=reply_lang,
+                    timeline_type="UNSUPPORTED_LANGUAGE_ESCALATED",
+                    timeline_summary=(
+                        "Escalated due to unsupported/restricted language "
+                        f"({detected_customer_lang})"
+                    ),
+                )
+
+            reply = render_message(
+                reply_lang,
+                "unsupported_language",
+                brand_templates=policy.templates,
+                supported_languages=", ".join(policy.supported_languages),
+                brand=shipment.brand,
+                awb=shipment.awb,
+            )
+            return self._finalize_reply(
+                db=db,
+                conv=conv,
+                shipment=shipment,
+                reply=reply,
+                lang=reply_lang,
+                timeline_type="UNSUPPORTED_LANGUAGE_CLARIFICATION",
+                timeline_summary=(
+                    f"Requested clarification in supported languages ({detected_customer_lang})"
+                ),
             )
 
         # Snapshot fields and release lock while calling external LLM provider
@@ -333,13 +522,21 @@ class ConversationService:
         )
         db.commit()
 
-        # 2. LLM structured extraction outside DB row lock
-        extracted = self._llm.extract_turn(
-            sanitized_message=scrubbed,
-            reason_code=reason_code.value,
-            current_state=current_state.value,
-            preferred_language=detected_lang,
-        )
+        # 2. LLM structured extraction outside DB row lock (fail-safe on schema/provider errors)
+        extraction_error: str | None = None
+        extracted = None
+        try:
+            extracted = self._llm.extract_turn(
+                sanitized_message=scrubbed,
+                reason_code=reason_code.value,
+                current_state=current_state.value,
+                preferred_language=detected_lang,
+            )
+        except Exception as exc:
+            extraction_error = sanitize_exception_message(exc)
+            logger.warning(
+                "LLM extraction rejected for %s (%s)", awb, type(exc).__name__
+            )
 
         # 3. Re-acquire lock on Conversation and verify no concurrent takeover/opt-out occurred
         conv = db.scalar(
@@ -377,6 +574,29 @@ class ConversationService:
                 cost_inr=conv.cost_inr,
             )
 
+        if extraction_error is not None or extracted is None:
+            conv.state = ConversationState.HUMAN_REVIEW
+            conv.human_takeover = True
+            reply = render_message(
+                lang_hint,
+                "escalate_ops",
+                brand_templates=policy.templates,
+                brand=shipment.brand,
+                awb=shipment.awb,
+            )
+            return self._finalize_reply(
+                db=db,
+                conv=conv,
+                shipment=shipment,
+                reply=reply,
+                lang=lang_hint,
+                timeline_type="LLM_EXTRACTION_REJECTED",
+                timeline_summary="LLM extraction failed validation; escalated safely to ops",
+            )
+
+        if not policy.is_language_supported(extracted.language):
+            extracted = extracted.model_copy(update={"language": policy.default_language})
+
         conv.detected_language = extracted.language
         conv.llm_input_tokens += extracted.usage.input_tokens
         conv.llm_output_tokens += extracted.usage.output_tokens
@@ -385,7 +605,7 @@ class ConversationService:
         )
         conv.cost_source = self._cost_source_label()
 
-        # 4. Deterministic policy & workflow engine
+        # 4. Deterministic policy & workflow engine (enforces brand action & escalation limits)
         decision = self._policy.decide(
             current_state=conv.state,
             reason_code=reason_code,
@@ -396,6 +616,7 @@ class ConversationService:
             cod_amount=cod_amount,
             clock=self._clock,
             check_pincode_fn=lambda pin: self._tms.check_pincode(api_key, pin),
+            policy=policy,
         )
 
         conv.active_intent = decision.active_intent
@@ -424,6 +645,7 @@ class ConversationService:
                 action=decision.pending_action,
                 lang=decision.language,
                 api_key=api_key,
+                policy=policy,
             )
 
         conv.state = decision.next_state
@@ -440,8 +662,16 @@ class ConversationService:
                 )
             )
 
-        reply = render_message(decision.language, decision.reply_key, **decision.reply_params)
-        reply = sanitize_outbound_reply(reply, reply)
+        fallback_reply = render_message(
+            decision.language, decision.reply_key, **decision.reply_params
+        )
+        reply = render_message(
+            decision.language,
+            decision.reply_key,
+            brand_templates=policy.templates,
+            **decision.reply_params,
+        )
+        reply = sanitize_outbound_reply(reply, fallback_reply)
         conv.last_outbound_at = self._clock.now()
         conv.cost_inr += self._compute_msg_cost(1)
         db.add(
@@ -474,6 +704,7 @@ class ConversationService:
         ndr_event: NdrEvent,
         lang: str,
         api_key: str,
+        policy: ResolvedBrandPolicy,
     ) -> AgentTurnOutput:
         idem_key = f"OPT_OUT:{shipment.awb}:{ndr_event.ndr_id}"
         try:
@@ -495,7 +726,9 @@ class ConversationService:
         conv.active_intent = "opt_out"
         if not op_res.verified:
             conv.state = ConversationState.HUMAN_REVIEW
-            reply = render_message(lang, "action_ambiguous", awb=shipment.awb)
+            reply = render_message(
+                lang, "action_ambiguous", brand_templates=policy.templates, awb=shipment.awb
+            )
             return self._finalize_reply(
                 db=db,
                 conv=conv,
@@ -519,7 +752,7 @@ class ConversationService:
                 details={"ndr_id": ndr_event.ndr_id, "verified": True, "operation_ref": op_ref},
             )
         )
-        reply = render_message(lang, "opt_out")
+        reply = render_message(lang, "opt_out", brand_templates=policy.templates)
         return self._finalize_reply(
             db=db,
             conv=conv,
@@ -542,7 +775,29 @@ class ConversationService:
         action: str,
         lang: str,
         api_key: str,
+        policy: ResolvedBrandPolicy,
     ) -> AgentTurnOutput:
+        if not policy.is_action_enabled(action):
+            conv.state = ConversationState.HUMAN_REVIEW
+            conv.human_takeover = True
+            reply = render_message(
+                lang,
+                "action_disabled",
+                brand_templates=policy.templates,
+                action=action,
+                brand=shipment.brand,
+                awb=shipment.awb,
+            )
+            return self._finalize_reply(
+                db=db,
+                conv=conv,
+                shipment=shipment,
+                reply=reply,
+                lang=lang,
+                timeline_type="BRAND_ACTION_DISABLED",
+                timeline_summary=f"Blocked disabled brand action '{action}' before TMS execution",
+            )
+
         entities = conv.collected_entities
         try:
             if action == "reattempt":
@@ -619,9 +874,20 @@ class ConversationService:
             else:
                 raise ValueError(f"Unsupported pending action: {action}")
         except TMSValidationError as exc:
-            logger.warning("Validation blocked action %s on %s: %s", action, shipment.awb, exc)
+            logger.warning(
+                "Validation blocked action %s on %s: %s",
+                action,
+                shipment.awb,
+                sanitize_exception_message(exc),
+            )
             conv.state = ConversationState.ACTION_FAILED
-            reply = render_message(lang, "escalate_ops", brand=shipment.brand, awb=shipment.awb)
+            reply = render_message(
+                lang,
+                "escalate_ops",
+                brand_templates=policy.templates,
+                brand=shipment.brand,
+                awb=shipment.awb,
+            )
             return self._finalize_reply(
                 db=db,
                 conv=conv,
@@ -634,7 +900,13 @@ class ConversationService:
         except TMSError as exc:
             logger.error("TMS execution error on %s: %s", shipment.awb, type(exc).__name__)
             conv.state = ConversationState.ACTION_FAILED
-            reply = render_message(lang, "escalate_ops", brand=shipment.brand, awb=shipment.awb)
+            reply = render_message(
+                lang,
+                "escalate_ops",
+                brand_templates=policy.templates,
+                brand=shipment.brand,
+                awb=shipment.awb,
+            )
             return self._finalize_reply(
                 db=db,
                 conv=conv,
@@ -648,7 +920,9 @@ class ConversationService:
         if not op_res.verified:
             conv.state = ConversationState.HUMAN_REVIEW
             conv.human_takeover = True
-            reply = render_message(lang, "action_ambiguous", awb=shipment.awb)
+            reply = render_message(
+                lang, "action_ambiguous", brand_templates=policy.templates, awb=shipment.awb
+            )
             return self._finalize_reply(
                 db=db,
                 conv=conv,
@@ -665,7 +939,7 @@ class ConversationService:
         conv.state = ConversationState.RESOLVED
         conv.resolved_at = self._clock.now()
         resolved_key = "resolved_address" if action == "address_update" else f"resolved_{action}"
-        reply = render_message(lang, resolved_key, **reply_params)
+        reply = render_message(lang, resolved_key, brand_templates=policy.templates, **reply_params)
         return self._finalize_reply(
             db=db,
             conv=conv,
@@ -735,7 +1009,7 @@ class ConversationService:
         conversation_id: uuid.UUID,
         actor: TimelineActor = TimelineActor.AGENT,
     ) -> ReminderOutput:
-        """Enforce the strict one-reminder policy followed by ops handover."""
+        """Enforce the strict global <=1 reminder limit (or brand 0-reminder policy)."""
         conv = db.scalar(
             select(Conversation).where(Conversation.id == conversation_id).with_for_update()
         )
@@ -757,14 +1031,23 @@ class ConversationService:
                 handed_to_ops=False,
             )
 
+        policy = self._resolve_conversation_policy(db, conv, shipment.brand)
+        max_reminders = min(1, policy.reminder_policy.max_reminders)
+
         now = self._clock.now()
-        lang = conv.detected_language or "en"
-        if conv.reminder_count == 0:
+        lang = conv.detected_language or policy.default_language
+        if conv.reminder_count < max_reminders:
             conv.reminder_count = 1
             conv.reminder_sent_at = now
             conv.last_outbound_at = now
             conv.cost_inr += self._compute_msg_cost(1)
-            msg = render_message(lang, "reminder", brand=shipment.brand, awb=shipment.awb)
+            msg = render_message(
+                lang,
+                "reminder",
+                brand_templates=policy.templates,
+                brand=shipment.brand,
+                awb=shipment.awb,
+            )
             db.add(
                 Message(
                     conversation_id=conv.id,
@@ -805,9 +1088,7 @@ class ConversationService:
                 actor=(
                     TimelineActor.WORKER if actor == TimelineActor.WORKER else TimelineActor.SYSTEM
                 ),
-                summary=(
-                    "Customer did not reply after 1 reminder; handed over to operations"
-                ),
+                summary="Customer did not reply within reminder limit; handed over to operations",
             )
         )
         db.commit()

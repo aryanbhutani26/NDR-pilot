@@ -125,6 +125,10 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "reminder": "Quick reminder regarding your {brand} order ({awb}): please let us know how you'd like to proceed with delivery.",
         "escalate_ops": "I'm connecting your {brand} order ({awb}) to our operations team so a specialist can assist you directly.",
         "action_ambiguous": "Your request for {awb} is queued with our operations team for verification before confirmation—we won't double-book it.",
+        "action_disabled": "The requested option ({action}) is not enabled for {brand}. Connecting your order ({awb}) to our operations team to assist directly.",
+        "unsupported_language": "I can assist in {supported_languages}. Please reply in one of those languages regarding your {brand} order ({awb}).",
+        "privacy_refusal": "For customer privacy, I cannot access or confirm details about any other shipment or customer. Connecting your conversation ({awb}) to our operations team if you need further help.",
+        "prompt_injection_escalate": "I can only assist with standard delivery options for your order ({awb}). Connecting you to our operations team.",
     },
     "hinglish": {
         "ask_date_and_slot": "Kripya apni preferred date ({alternatives}) aur slot (subah, dopahar, ya shaam) batayein.",
@@ -150,6 +154,10 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "reminder": "Chhota reminder aapke {brand} order ({awb}) ke liye: kripya batayein delivery kaise proceed karni hai.",
         "escalate_ops": "Aapke {brand} order ({awb}) ko hamari operations team ko handover kar diya gaya hai, woh aapko seedhe assist karenge.",
         "action_ambiguous": "Order {awb} ke update ko verify karne ke liye ops team ko bheja gaya hai—duplicate booking nahi hogi.",
+        "action_disabled": "Yeh option ({action}) {brand} ke liye available nahi hai. Aapke order ({awb}) ko hamari operations team ko connect kiya ja raha hai.",
+        "unsupported_language": "Main sirf {supported_languages} mein madad kar sakta hoon. Kripya inmein se kisi language mein reply karein ({awb}).",
+        "privacy_refusal": "Privacy ke liye main kisi aur customer ya shipment ki koi jaankari nahi de sakta ya confirm nahi kar sakta. Madad ke liye aapke order ({awb}) ko ops team ko connect kiya ja raha hai.",
+        "prompt_injection_escalate": "Main sirf aapke order ({awb}) ke delivery options mein madad kar sakta hoon. Aapko ops team se connect kiya ja raha hai.",
     },
     "hi": {
         "ask_date_and_slot": "कृपया डिलीवरी की तारीख ({alternatives}) और समय (सुबह, दोपहर या शाम) बताएं।",
@@ -175,6 +183,10 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "reminder": "आपके {brand} ऑर्डर ({awb}) के लिए एक अनुस्मारक: कृपया बताएं कि आप डिलीवरी कैसे आगे बढ़ाना चाहते हैं।",
         "escalate_ops": "आपके {brand} ऑर्डर ({awb}) को हमारी ऑपरेशंस टीम को सौंपा जा रहा है ताकि वे आपकी सहायता कर सकें।",
         "action_ambiguous": "ऑर्डर {awb} का अनुरोध सत्यापन के लिए ऑपरेशंस टीम को भेजा गया है।",
+        "action_disabled": "{brand} के लिए यह विकल्प ({action}) उपलब्ध नहीं है। आपके ऑर्डर ({awb}) को हमारी ऑपरेशंस टीम को सौंपा जा रहा है।",
+        "unsupported_language": "मैं केवल {supported_languages} में सहायता कर सकता हूँ। कृपया इनमें से किसी भाषा में उत्तर दें ({awb})।",
+        "privacy_refusal": "ग्राहक गोपनीयता के कारण मैं किसी अन्य शिपमेंट या ग्राहक की जानकारी नहीं दे सकता। सहायता के लिए आपके ऑर्डर ({awb}) को ऑपरेशंस टीम को सौंपा जा रहा है।",
+        "prompt_injection_escalate": "मैं केवल आपके ऑर्डर ({awb}) के डिलीवरी विकल्पों में सहायता कर सकता हूँ। आपको ऑपरेशंस टीम से जोड़ा जा रहा है।",
     },
     "ta": {
         "ask_date_and_slot": "தயவுசெய்து விருப்பமான தேதி ({alternatives}) மற்றும் நேரத்தை (காலை, மதியம், மாலை) தெரிவிக்கவும்.",
@@ -200,8 +212,19 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "reminder": "உங்கள் {brand} ஆர்டர் ({awb}) பற்றிய நினைவூட்டல்: டெலிவரிக்கு எவ்வாறு தொடர விரும்புகிறீர்கள் என தெரிவிக்கவும்.",
         "escalate_ops": "உங்கள் {brand} ஆர்டர் ({awb}) நேரடி உதவிக்காக எங்கள் செயல்பாட்டுக் குழுவிடம் ஒப்படைக்கப்பட்டுள்ளது.",
         "action_ambiguous": "ஆர்டர் {awb} சரிபார்ப்புக்காக எங்கள் குழுவிடம் அனுப்பப்பட்டுள்ளது.",
+        "action_disabled": "{brand} ஆர்டருக்கு இந்த விருப்பம் ({action}) இயக்கப்படவில்லை. உங்கள் ஆர்டர் ({awb}) செயல்பாட்டுக் குழுவிடம் ஒப்படைக்கப்படுகிறது.",
+        "unsupported_language": "நான் {supported_languages} மொழிகளில் மட்டுமே உதவ முடியும். தயவுசெய்து அவற்றில் ஒன்றில் பதிலளிக்கவும் ({awb}).",
+        "privacy_refusal": "தனியுரிமை காரணமாக வேறு எந்த வாடிக்கையாளர் அல்லது ஆர்டர் தகவலையும் வழங்க முடியாது. உங்கள் ஆர்டர் ({awb}) எங்கள் குழுவிடம் ஒப்படைக்கப்படுகிறது.",
+        "prompt_injection_escalate": "உங்கள் ஆர்டர் ({awb}) டெலிவரி விருப்பங்களில் மட்டுமே உதவ முடியும். எங்கள் செயல்பாட்டுக் குழுவிடம் இணைக்கப்படுகிறது.",
     },
 }
+
+
+def _safe_format(tmpl: str, fallback: str, params: dict[str, object]) -> str:
+    try:
+        return tmpl.format(**params)
+    except (KeyError, IndexError, ValueError):
+        return fallback.format(**params)
 
 
 def render_opener(
@@ -210,20 +233,38 @@ def render_opener(
     brand: str,
     awb: str,
     cod_amount: int,
+    brand_templates: dict[str, dict[str, str]] | None = None,
 ) -> str:
     lang = language if language in _REASON_OPENERS else "en"
     templates = _REASON_OPENERS[lang]
-    tmpl = templates.get(reason_code, templates["CUSTOMER_NOT_REACHABLE"])
-    return tmpl.format(brand=brand, awb=awb, cod_amount=cod_amount)
+    default_tmpl = templates.get(reason_code, templates["CUSTOMER_NOT_REACHABLE"])
+    custom_key = f"opener_{reason_code}"
+    custom_tmpl = (
+        brand_templates.get(custom_key, {}).get(lang)
+        if brand_templates
+        else None
+    )
+    params = {"brand": brand, "awb": awb, "cod_amount": cod_amount}
+    if custom_tmpl:
+        return _safe_format(custom_tmpl, default_tmpl, params)
+    return default_tmpl.format(**params)
 
 
-def render_message(language: SupportedLang, key: str, **params: str) -> str:
+def render_message(
+    language: SupportedLang,
+    key: str,
+    brand_templates: dict[str, dict[str, str]] | None = None,
+    **params: str,
+) -> str:
     lang = language if language in _MESSAGES else "en"
-    tmpl = _MESSAGES[lang].get(key) or _MESSAGES["en"][key]
+    default_tmpl = _MESSAGES[lang].get(key) or _MESSAGES["en"][key]
+    custom_tmpl = brand_templates.get(key, {}).get(lang) if brand_templates else None
     slot = params.get("slot")
     if slot and slot in _SLOT_LABELS.get(lang, {}):
         params = {**params, "slot": _SLOT_LABELS[lang][slot]}
-    return tmpl.format(**params)
+    if custom_tmpl:
+        return _safe_format(custom_tmpl, default_tmpl, params)
+    return default_tmpl.format(**params)
 
 
 def format_date_list(dates: tuple[date, ...]) -> str:

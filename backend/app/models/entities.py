@@ -46,7 +46,9 @@ class BrandConfig(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String(128), unique=True, nullable=False, index=True)
+    policy_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     tone: Mapped[str] = mapped_column(String(64), nullable=False, default="empathetic_concise")
+    default_language: Mapped[str] = mapped_column(String(16), nullable=False, default="en")
     supported_languages: Mapped[list[str]] = mapped_column(
         JSONB, nullable=False, default=lambda: ["en", "hi", "hinglish", "ta"]
     )
@@ -57,6 +59,10 @@ class BrandConfig(Base):
     )
     templates: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     escalation_rules: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    reminder_policy: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=lambda: {"max_reminders": 1, "silence_minutes": 15}
+    )
+    restrictions: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
@@ -171,6 +177,7 @@ class Conversation(Base):
     detected_language: Mapped[str | None] = mapped_column(String(16), nullable=True, index=True)
     active_intent: Mapped[str | None] = mapped_column(String(64), nullable=True)
     collected_entities: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    brand_policy_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     reminder_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     reminder_sent_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True

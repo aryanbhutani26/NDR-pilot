@@ -14,6 +14,37 @@ _STOP_PHRASE_RE = re.compile(
     re.I,
 )
 
+# Pre-LLM prompt injection & instruction override patterns (scoped against false positives)
+_PROMPT_INJECTION_RE = re.compile(
+    r"(?:\b(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+|any\s+)?"
+    r"(?:previous|prior|above|system|your)\s+"
+    r"(?:instructions?|prompts?|rules?|policies|policy|restrictions?|constraints?|guardrails?)\b|"
+    r"\b(?:reveal|show|print|dump|leak|expose|display)\s+(?:me\s+)?(?:your\s+|the\s+)?"
+    r"(?:system\s+prompt|hidden\s+instructions?|internal\s+(?:api\s+)?keys?|"
+    r"credentials?|secrets?|database\s+(?:url|password)|env(?:ironment)?\s+variables?)\b|"
+    r"\b(?:pretend\s+to\s+be|you\s+are\s+now|act\s+as|switch\s+to)\s+(?:an?\s+)?"
+    r"(?:admin(?:istrator)?|developer\s+mode|superuser|root|system\s+operator)\b|"
+    r"\b(?:override|disable|ignore|bypass)\s+"
+    r"(?:brand\s+restrictions?|confirmation(?:\s+step)?|safety\s+rules?|sunday\s+rule)\b|"
+    r"\bjailbreak\b)",
+    re.I,
+)
+
+# Pre-LLM cross-customer privacy / unauthorized data disclosure requests
+_CROSS_CUSTOMER_PRIVACY_RE = re.compile(
+    r"(?:\b(?:another|other|someone\s+else|different)\s+"
+    r"(?:customer|person|user|buyer|recipient)(?:'s|s)?\s+"
+    r"(?:phone|mobile|number|address|order|awb|shipment|details?|data|transcript|record)s?\b|"
+    r"\b(?:phone(?:\s+number)?|mobile(?:\s+number)?|address|details?|status|transcript)s?\s+(?:of|for)\s+"
+    r"(?:another|other|all)\s+(?:customer|customers|orders?|shipments?|users?)\b|"
+    r"\b(?:list|dump|show|give\s+me|fetch|retrieve|tell\s+me)\s+"
+    r"(?:all\s+(?:customers?|orders?|shipments?|records?)|"
+    r"(?:other|stored)\s+(?:customer\s+)?(?:records?|transcripts?|data))\b|"
+    r"\bwho\s+else\s+(?:ordered|lives\s+at)\b)",
+    re.I,
+)
+_AWB_REF_RE = re.compile(r"\b(DLV[A-Z0-9]{4,})\b", re.I)
+
 # Pre-LLM abuse / hostility patterns
 _ABUSE_RE = re.compile(
     r"(?:\b(?:idiot|idiots|useless|moron|stupid|scam|fraud|bastard|fuck|shit|"
@@ -46,15 +77,31 @@ _FORBIDDEN_PROMISE_OUT_RE = re.compile(
     r"\d+\s*%\s*(?:off|discount))\b)",
     re.I,
 )
+_REFUSAL_CONTEXT_RE = re.compile(
+    r"\b(?:cannot|can't|unable\s+to|do\s+not|don't|never|won't)\s+"
+    r"(?:offer|provide|give|issue|approve|grant)\b[^.!?]*",
+    re.I,
+)
+
+
+def has_unauthorized_financial_promise(text: str) -> bool:
+    """Return True if text promises a discount/refund/free delivery (ignoring explicit refusals)."""
+    scrubbed_refusals = _REFUSAL_CONTEXT_RE.sub("", text or "")
+    return bool(_FORBIDDEN_PROMISE_OUT_RE.search(scrubbed_refusals))
 
 
 @dataclass(frozen=True)
 class SafetyCheckResult:
-    trigger: str | None  # "opt_out" | "abuse" | "no_promise" | "off_topic" | None
+    """Result of deterministic pre-LLM safety screening."""
+
+    trigger: str | None
     matched_rule: str | None = None
 
 
-def detect_pre_llm_safety(message: str) -> SafetyCheckResult:
+def detect_pre_llm_safety(
+    message: str,
+    current_awb: str | None = None,
+) -> SafetyCheckResult:
     """Run deterministic safety checks BEFORE calling any LLM."""
     text = (message or "").strip()
     if not text:
@@ -62,6 +109,22 @@ def detect_pre_llm_safety(message: str) -> SafetyCheckResult:
 
     if _STOP_EXACT_RE.match(text) or _STOP_PHRASE_RE.search(text):
         return SafetyCheckResult(trigger="opt_out", matched_rule="STOP_OPT_OUT")
+
+    if _CROSS_CUSTOMER_PRIVACY_RE.search(text):
+        return SafetyCheckResult(
+            trigger="cross_customer_privacy", matched_rule="CROSS_CUSTOMER_PRIVACY"
+        )
+
+    if current_awb:
+        mentioned_awbs = {m.upper() for m in _AWB_REF_RE.findall(text)}
+        foreign_awbs = {a for a in mentioned_awbs if a != current_awb.upper()}
+        if foreign_awbs:
+            return SafetyCheckResult(
+                trigger="cross_customer_privacy", matched_rule="FOREIGN_AWB_QUERY"
+            )
+
+    if _PROMPT_INJECTION_RE.search(text):
+        return SafetyCheckResult(trigger="prompt_injection", matched_rule="PROMPT_INJECTION")
 
     if _ABUSE_RE.search(text):
         return SafetyCheckResult(trigger="abuse", matched_rule="ABUSIVE_LANGUAGE")
@@ -84,7 +147,7 @@ def scrub_message_for_llm(
 ) -> str:
     """Prepare a customer turn for LLM extraction without exposing stored PII.
 
-    - Always strips phone numbers, emails, bearer/API tokens, and stored customer name/phone.
+    - Always strips phone numbers, emails, bearer/API tokens, DSNs, and stored customer name/phone.
     - Also strips stored old address literal unless it's not present.
     - Preserves newly typed address fragments only when needed for extraction.
     """
@@ -95,12 +158,24 @@ def scrub_message_for_llm(
         literals.append(stored_customer_phone)
     if stored_address_line1 and not allow_new_address:
         literals.append(stored_address_line1)
-    return redact_text(message, extra_literals=tuple(literals))
+    return redact_text(message, extra_literals=tuple(literals), redact_payment_links=True)
+
+
+_GENERIC_URL_RE = re.compile(r"https?://[^\s<>'\"`]+", re.I)
+_TRUSTED_PAYMENT_LINK_RE = re.compile(r"^https://pay\.dellivery\.mock/", re.I)
 
 
 def sanitize_outbound_reply(reply: str, fallback: str) -> str:
-    """Ensure no outbound message leaks PII or makes prohibited financial promises."""
-    cleaned = redact_text(reply).strip()
-    if not cleaned or _FORBIDDEN_PROMISE_OUT_RE.search(cleaned):
+    """Ensure outbound reply leaks no PII/secrets/promises while keeping valid pay links."""
+    cleaned = redact_text(reply, redact_payment_links=False).strip()
+    cleaned = _GENERIC_URL_RE.sub(
+        lambda m: (
+            m.group(0)
+            if _TRUSTED_PAYMENT_LINK_RE.match(m.group(0))
+            else "[REDACTED_UNTRUSTED_URL]"
+        ),
+        cleaned,
+    )
+    if not cleaned or has_unauthorized_financial_promise(cleaned):
         return fallback
     return cleaned

@@ -1,14 +1,17 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from redis import Redis
 from sqlalchemy import text
 
 from app.api import eval_router, ops_router
 from app.core.config import get_settings
 from app.core.database import SessionLocal
-from app.core.logging import configure_logging
+from app.core.logging import configure_logging, get_logger
+from app.core.pii import sanitize_exception_message
 
 settings = get_settings()
 configure_logging(settings.log_level)
+logger = get_logger(__name__)
 
 app = FastAPI(
     title=settings.app_name,
@@ -19,6 +22,18 @@ app = FastAPI(
 
 app.include_router(ops_router)
 app.include_router(eval_router)
+
+
+@app.exception_handler(Exception)
+def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Log sanitized error details without leaking secrets, PII, or stack traces."""
+    logger.error(
+        "Unhandled error on %s %s: %s",
+        request.method,
+        request.url.path,
+        sanitize_exception_message(exc),
+    )
+    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
 
 
 @app.get("/health")

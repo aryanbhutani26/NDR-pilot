@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.core.clock import Clock, SystemClock
 from app.core.logging import get_logger
+from app.core.pii import sanitize_exception_message
 from app.models.entities import PollingCheckpoint
 from app.services.tms_service import ReliableTMSService
 
@@ -178,7 +179,7 @@ class NdrPollingWorker:
                 cp.status = "FAILED"
                 cp.locked_by = None
                 cp.lock_expires_at = None
-                cp.last_error = str(exc)[:500]
+                cp.last_error = sanitize_exception_message(exc)
                 db.commit()
             raise
 

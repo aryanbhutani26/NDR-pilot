@@ -4,10 +4,11 @@ from typing import Any
 
 from app.agent.schemas import WorkflowDecision
 from app.agent.templates import format_date_list
-from app.core.clock import Clock, available_reattempt_dates, validate_reattempt_date
+from app.core.clock import VALID_SLOTS, Clock, available_reattempt_dates, validate_reattempt_date
 from app.integrations.llm.schemas import ExtractedTurn
 from app.integrations.tms.base import PincodeCheckDTO
 from app.models.enums import ConversationState, NdrReasonCode
+from app.services.brand_config import ResolvedBrandPolicy
 
 
 class ReattemptWorkflow:
@@ -20,13 +21,14 @@ class ReattemptWorkflow:
         brand: str,
         awb: str,
         clock: Clock,
+        max_invalid_attempts: int = 2,
     ) -> WorkflowDecision:
         lang = extracted.language
         updated = dict(entities)
         alternatives = available_reattempt_dates(clock)
         alt_str = format_date_list(alternatives)
 
-        if extracted.slot:
+        if extracted.slot and extracted.slot in VALID_SLOTS:
             updated["slot"] = extracted.slot
 
         if extracted.requested_date is not None or extracted.day_offset is not None:
@@ -40,7 +42,7 @@ class ReattemptWorkflow:
                 bad_attempts = int(updated.get("invalid_date_attempts", 0)) + 1
                 updated["invalid_date_attempts"] = bad_attempts
 
-                if date_res.escalate_to_ops or bad_attempts >= 2:
+                if date_res.escalate_to_ops or bad_attempts >= max_invalid_attempts:
                     return WorkflowDecision(
                         next_state=ConversationState.HUMAN_REVIEW,
                         language=lang,
@@ -139,6 +141,7 @@ class AddressIssueWorkflow:
         entities: dict[str, Any],
         awb: str,
         check_pincode_fn: Callable[[str], PincodeCheckDTO],
+        max_invalid_attempts: int = 3,
     ) -> WorkflowDecision:
         lang = extracted.language
         updated = dict(entities)
@@ -156,7 +159,7 @@ class AddressIssueWorkflow:
                 updated["pincode_validated"] = False
                 bad_pins = int(updated.get("invalid_pincode_attempts", 0)) + 1
                 updated["invalid_pincode_attempts"] = bad_pins
-                if bad_pins >= 3:
+                if bad_pins >= max_invalid_attempts:
                     return WorkflowDecision(
                         next_state=ConversationState.HUMAN_REVIEW,
                         language=lang,
@@ -301,14 +304,53 @@ class DeterministicPolicyEngine:
         cod_amount: int,
         clock: Clock,
         check_pincode_fn: Callable[[str], PincodeCheckDTO],
+        policy: ResolvedBrandPolicy | None = None,
     ) -> WorkflowDecision:
         lang = extracted.language
         updated = dict(entities)
         pending = updated.get("pending_action")
+        max_date_tries = policy.escalation_rules.max_invalid_date_attempts if policy else 2
+        max_pin_tries = policy.escalation_rules.max_invalid_pincode_attempts if policy else 3
 
-        # 1. Confirmation gate when awaiting confirmation
+        def _reject_if_disabled(action_name: str) -> WorkflowDecision | None:
+            if policy and not policy.is_action_enabled(action_name):
+                reply_lang = (
+                    lang
+                    if (not policy or policy.is_language_supported(lang))
+                    else policy.default_language
+                )
+                return WorkflowDecision(
+                    next_state=ConversationState.HUMAN_REVIEW,
+                    language=reply_lang,
+                    active_intent=action_name,
+                    collected_entities=updated,
+                    reply_key="action_disabled",
+                    reply_params={"action": action_name, "brand": brand, "awb": awb},
+                    escalate_reason=f"BRAND_ACTION_DISABLED:{action_name}",
+                    timeline_events=[
+                        (
+                            "BRAND_ACTION_DISABLED",
+                            f"Action '{action_name}' disabled by brand policy; escalated to ops",
+                        )
+                    ],
+                )
+            return None
+
+        # 1. Confirmation gate when awaiting confirmation (global invariant)
         if current_state == ConversationState.AWAITING_CONFIRMATION and pending:
+            if pending not in {"reattempt", "address_update", "prepaid", "rto"}:
+                return WorkflowDecision(
+                    next_state=ConversationState.HUMAN_REVIEW,
+                    language=lang,
+                    collected_entities=updated,
+                    reply_key="escalate_ops",
+                    reply_params={"brand": brand, "awb": awb},
+                    escalate_reason="INVALID_PENDING_ACTION",
+                )
             if extracted.intent == "confirm":
+                disabled_decision = _reject_if_disabled(str(pending))
+                if disabled_decision is not None:
+                    return disabled_decision
                 return WorkflowDecision(
                     next_state=ConversationState.EXECUTING,
                     language=lang,
@@ -324,7 +366,9 @@ class DeterministicPolicyEngine:
                 if pending == "reattempt":
                     updated.pop("scheduled_date", None)
                     updated.pop("slot", None)
-                    return self._reattempt.evaluate(extracted, updated, brand, awb, clock)
+                    return self._reattempt.evaluate(
+                        extracted, updated, brand, awb, clock, max_invalid_attempts=max_date_tries
+                    )
                 if pending == "address_update":
                     updated.pop("pincode", None)
                     updated.pop("pincode_validated", None)
@@ -351,7 +395,12 @@ class DeterministicPolicyEngine:
             and intent in {"unclear"}
             and current_state in {ConversationState.CONTACTED, ConversationState.COLLECTING_INFO}
         ):
-            return self._address.evaluate(extracted, updated, awb, check_pincode_fn)
+            disabled_decision = _reject_if_disabled("address_update")
+            if disabled_decision is not None:
+                return disabled_decision
+            return self._address.evaluate(
+                extracted, updated, awb, check_pincode_fn, max_invalid_attempts=max_pin_tries
+            )
 
         if intent == "reattempt" or (
             reason_code
@@ -362,12 +411,23 @@ class DeterministicPolicyEngine:
                 or extracted.slot is not None
             )
         ):
-            return self._reattempt.evaluate(extracted, updated, brand, awb, clock)
+            disabled_decision = _reject_if_disabled("reattempt")
+            if disabled_decision is not None:
+                return disabled_decision
+            return self._reattempt.evaluate(
+                extracted, updated, brand, awb, clock, max_invalid_attempts=max_date_tries
+            )
 
         if intent == "prepaid":
+            disabled_decision = _reject_if_disabled("prepaid")
+            if disabled_decision is not None:
+                return disabled_decision
             return self._cod.evaluate(extracted, updated, brand, awb, cod_amount)
 
         if intent == "rto":
+            disabled_decision = _reject_if_disabled("rto")
+            if disabled_decision is not None:
+                return disabled_decision
             return self._rto.evaluate(extracted, updated, brand, awb)
 
         if intent == "off_topic":
@@ -399,12 +459,22 @@ class DeterministicPolicyEngine:
             updated.get("active_intent") == "address_update"
             or reason_code == NdrReasonCode.ADDRESS_ISSUE
         ):
-            return self._address.evaluate(extracted, updated, awb, check_pincode_fn)
+            disabled_decision = _reject_if_disabled("address_update")
+            if disabled_decision is not None:
+                return disabled_decision
+            return self._address.evaluate(
+                extracted, updated, awb, check_pincode_fn, max_invalid_attempts=max_pin_tries
+            )
         if reason_code in {
             NdrReasonCode.CUSTOMER_NOT_REACHABLE,
             NdrReasonCode.FUTURE_DELIVERY_REQUESTED,
         }:
-            return self._reattempt.evaluate(extracted, updated, brand, awb, clock)
+            disabled_decision = _reject_if_disabled("reattempt")
+            if disabled_decision is not None:
+                return disabled_decision
+            return self._reattempt.evaluate(
+                extracted, updated, brand, awb, clock, max_invalid_attempts=max_date_tries
+            )
         return WorkflowDecision(
             next_state=ConversationState.COLLECTING_INFO,
             language=lang,

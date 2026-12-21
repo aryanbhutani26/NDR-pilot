@@ -1,7 +1,7 @@
 from google import genai
 from google.genai import types
 
-from app.core.pii import redact_text
+from app.core.pii import redact_text, sanitize_exception_message
 from app.integrations.llm.base import LLMProvider
 from app.integrations.llm.schemas import ExtractedTurn, LLMUsage, ReplyGenerationRequest
 
@@ -12,6 +12,7 @@ class GeminiLLMProvider(LLMProvider):
     def __init__(self, api_key: str, model: str = "gemini-2.5-flash") -> None:
         if not api_key:
             raise ValueError("GEMINI_API_KEY must be set when LLM_MODE=gemini")
+        self._api_key = api_key
         self._client = genai.Client(api_key=api_key)
         self._model = model
 
@@ -36,15 +37,18 @@ class GeminiLLMProvider(LLMProvider):
             f"Preferred language hint: {preferred_language or 'unknown'}\n"
             f"Customer message: {clean_msg}"
         )
-        response = self._client.models.generate_content(
-            model=self._model,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                temperature=0.0,
-                response_mime_type="application/json",
-                response_schema=ExtractedTurn,
-            ),
-        )
+        try:
+            response = self._client.models.generate_content(
+                model=self._model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    temperature=0.0,
+                    response_mime_type="application/json",
+                    response_schema=ExtractedTurn,
+                ),
+            )
+        except Exception as exc:
+            raise RuntimeError(sanitize_exception_message(exc, (self._api_key,))) from None
         parsed = ExtractedTurn.model_validate_json(response.text)
         usage_meta = getattr(response, "usage_metadata", None)
         if usage_meta is not None:
@@ -65,11 +69,14 @@ class GeminiLLMProvider(LLMProvider):
             f"COD amount: INR {request.cod_amount}\n"
             f"Instruction: {redact_text(request.workflow_instruction)}\n"
         )
-        response = self._client.models.generate_content(
-            model=self._model,
-            contents=prompt,
-            config=types.GenerateContentConfig(temperature=0.2),
-        )
+        try:
+            response = self._client.models.generate_content(
+                model=self._model,
+                contents=prompt,
+                config=types.GenerateContentConfig(temperature=0.2),
+            )
+        except Exception as exc:
+            raise RuntimeError(sanitize_exception_message(exc, (self._api_key,))) from None
         usage_meta = getattr(response, "usage_metadata", None)
         in_tok = getattr(usage_meta, "prompt_token_count", 0) or 0 if usage_meta else 0
         out_tok = getattr(usage_meta, "candidates_token_count", 0) or 0 if usage_meta else 0

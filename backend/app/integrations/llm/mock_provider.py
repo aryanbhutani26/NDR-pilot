@@ -129,7 +129,19 @@ def _extract_address_parts(msg: str) -> tuple[str | None, str | None, str | None
     elif m_prefix:
         landmark = m_prefix.group(1).strip(" ,.")
         line1 = without_pin[: m_prefix.start()].strip(" ,.")
-    elif "," in without_pin and len(without_pin) >= 8:
+    elif (
+        "," in without_pin
+        and len(without_pin) >= 8
+        and (
+            pincode is not None
+            or re.search(
+                r"\b(?:flat|house|h\.?\s*no|plot|sector|block|road|street|lane|nagar|"
+                r"colony|apt|apartment|floor|society|vihar|enclave|tower)\b",
+                without_pin,
+                re.I,
+            )
+        )
+    ):
         line1 = without_pin
 
     if line1 and len(line1) < 3:
