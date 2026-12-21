@@ -65,3 +65,4 @@ class TimelineActor(StrEnum):
     CUSTOMER = "customer"
     OPERATOR = "operator"
     TMS = "tms"
+    WORKER = "worker"

@@ -1,0 +1,209 @@
+
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+from app.core.config import Settings
+from app.core.dependencies import build_runtime_container, get_runtime_container
+from app.main import app
+from app.models import ShipmentTimelineEvent
+from app.models.enums import ShipmentStatus
+
+
+def _configure_test_app(
+    db_session,
+    monkeypatch,
+    enable_eval: bool,
+    frozen_monday_clock,
+    sample_ndr_events,
+):
+    from app.core import config as config_mod
+    from app.core.database import get_db
+    from app.integrations.tms import MockFaultConfig, MockTMSClient
+
+    test_settings = Settings(
+        app_env="test",
+        enable_eval_api=enable_eval,
+        ops_api_token="test-ops-secret-token",
+        ops_auth_secret="test-fernet-signing-secret",
+        tms_rate_limit_per_min=500,
+    )
+    monkeypatch.setattr(config_mod, "get_settings", lambda: test_settings)
+    # Also patch module-level get_settings references inside routers
+    from app.api import eval_routes, ops_routes
+
+    monkeypatch.setattr(eval_routes, "get_settings", lambda: test_settings)
+    monkeypatch.setattr(ops_routes, "get_settings", lambda: test_settings)
+
+    mock_tms = MockTMSClient(
+        events=sample_ndr_events,
+        fault_config=MockFaultConfig(rate_limit_per_min=500),
+        clock=frozen_monday_clock,
+    )
+    container = build_runtime_container(
+        settings=test_settings, clock=frozen_monday_clock, tms_adapter=mock_tms
+    )
+
+    app.dependency_overrides[get_db] = lambda: db_session
+    app.dependency_overrides[get_runtime_container] = lambda: container
+    return TestClient(app), container, mock_tms
+
+
+def test_eval_api_disabled_by_default(
+    db_session, monkeypatch, frozen_monday_clock, sample_ndr_events
+):
+    client, _, _ = _configure_test_app(
+        db_session, monkeypatch, enable_eval=False,
+        frozen_monday_clock=frozen_monday_clock, sample_ndr_events=sample_ndr_events,
+    )
+    try:
+        r1 = client.post(
+            "/api/eval/conversations",
+            json={"awb": "DLVTEST1001", "tms_api_key": "secret-eval-key"},
+        )
+        assert r1.status_code == 404
+        r2 = client.post(
+            "/api/eval/conversations/00000000-0000-0000-0000-000000000000/messages",
+            json={"text": "hello"},
+        )
+        assert r2.status_code == 404
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_eval_api_exact_contracts_and_no_plaintext_key_storage(
+    db_session, monkeypatch, frozen_monday_clock, sample_ndr_events, caplog
+):
+    client, container, mock_tms = _configure_test_app(
+        db_session, monkeypatch, enable_eval=True,
+        frozen_monday_clock=frozen_monday_clock, sample_ndr_events=sample_ndr_events,
+    )
+    secret_key = "eval-tms-key-plaintext-must-not-leak"
+    try:
+        start_resp = client.post(
+            "/api/eval/conversations",
+            json={"awb": "DLVTEST1001", "tms_api_key": secret_key},
+        )
+        assert start_resp.status_code == 200
+        start_body = start_resp.json()
+        assert set(start_body.keys()) == {"conversation_id", "messages"}
+        assert isinstance(start_body["conversation_id"], str)
+        assert len(start_body["messages"]) == 1
+        assert set(start_body["messages"][0].keys()) == {"text"}
+
+        conv_id = start_body["conversation_id"]
+        m1 = client.post(
+            f"/api/eval/conversations/{conv_id}/messages",
+            json={"text": "Deliver tomorrow morning please"},
+        )
+        assert m1.status_code == 200
+        assert set(m1.json().keys()) == {"messages"}
+        assert set(m1.json()["messages"][0].keys()) == {"text"}
+
+        m2 = client.post(
+            f"/api/eval/conversations/{conv_id}/messages",
+            json={"text": "Yes, correct"},
+        )
+        assert m2.status_code == 200
+        assert set(m2.json().keys()) == {"messages"}
+        # Synchronous completion: TMS write already verified before HTTP response returns!
+        assert mock_tms.get_shipment(secret_key, "DLVTEST1001").status == "REATTEMPT_SCHEDULED"
+
+        # Ensure secret_key never appears in logs or DB audit/timeline/messages
+        assert secret_key not in caplog.text
+        timeline = db_session.scalars(select(ShipmentTimelineEvent)).all()
+        for ev in timeline:
+            assert secret_key not in str(ev.metadata_json)
+            assert secret_key not in ev.summary
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_ops_api_auth_shipments_conversations_takeover_and_live_metrics(
+    db_session, monkeypatch, frozen_monday_clock, sample_ndr_events
+):
+    client, container, mock_tms = _configure_test_app(
+        db_session, monkeypatch, enable_eval=True,
+        frozen_monday_clock=frozen_monday_clock, sample_ndr_events=sample_ndr_events,
+    )
+    auth_headers = {"Authorization": "Bearer test-ops-secret-token"}
+    try:
+        # Unauthorized requests must be rejected
+        assert client.get("/api/ops/metrics").status_code == 401
+        assert client.get("/api/ops/shipments").status_code == 401
+
+        # Ingest & run 2 conversations (1 reattempt + confirmed delivery, 1 RTO)
+        container.tms_service.ingest_all_ndr_events(db_session, "k")
+        c1 = container.conversation_service.start_conversation(db_session, "DLVTEST1001", "k")
+        container.conversation_service.handle_customer_message(
+            db_session, c1.conversation_id, "Deliver tomorrow morning", "k"
+        )
+        container.conversation_service.handle_customer_message(
+            db_session, c1.conversation_id, "Yes, correct", "k"
+        )
+        # Confirm actual courier delivery -> rescued_delivered_count = 1 (distinct from scheduled)
+        deliver_resp = client.post(
+            "/api/ops/shipments/DLVTEST1001/delivery-outcome",
+            json={"delivered": True},
+            headers=auth_headers,
+        )
+        assert deliver_resp.status_code == 200
+        assert deliver_resp.json()["current_status"] == ShipmentStatus.DELIVERED_RESCUED.value
+
+        # List & filter shipments; verify no raw phone numbers exposed
+        ships_resp = client.get(
+            "/api/ops/shipments?brand=Bewakoof&awb=DLVTEST1001", headers=auth_headers
+        )
+        assert ships_resp.status_code == 200
+        ships_data = ships_resp.json()
+        assert ships_data["total"] == 1
+        assert ships_data["items"][0]["customer_phone_masked"] == "******3210"
+        assert "9876543210" not in ships_resp.text
+
+        # Takeover, manual reply, and release
+        take_resp = client.post(
+            f"/api/ops/conversations/{c1.conversation_id}/takeover",
+            json={"operator_id": "fatima"},
+            headers=auth_headers,
+        )
+        assert take_resp.status_code == 200
+        assert take_resp.json()["human_takeover"] is True
+
+        rep_resp = client.post(
+            f"/api/ops/conversations/{c1.conversation_id}/reply",
+            json={"operator_id": "fatima", "text": "Your courier will reach before noon."},
+            headers=auth_headers,
+        )
+        assert rep_resp.status_code == 200
+        assert rep_resp.json()["sender"] == "operator"
+
+        rel_resp = client.post(
+            f"/api/ops/conversations/{c1.conversation_id}/release",
+            json={"operator_id": "fatima"},
+            headers=auth_headers,
+        )
+        assert rel_resp.status_code == 200
+        assert rel_resp.json()["human_takeover"] is False
+
+        # Conversation detail & timeline integrity
+        detail = client.get(f"/api/ops/conversations/{c1.conversation_id}", headers=auth_headers)
+        assert detail.status_code == 200
+        timeline_types = [e["event_type"] for e in detail.json()["timeline"]]
+        assert "NDR_INGESTED" in timeline_types
+        assert "TMS_OP_VERIFIED" in timeline_types
+        assert "DELIVERY_CONFIRMED" in timeline_types
+        assert "HUMAN_TAKEOVER" in timeline_types
+        assert "OPERATOR_MESSAGE_SENT" in timeline_types
+
+        # Live metrics & worker status
+        metrics = client.get("/api/ops/metrics", headers=auth_headers)
+        assert metrics.status_code == 200
+        m = metrics.json()
+        assert m["total_ndr_events"] == 3
+        assert m["rescued_delivered_count"] == 1
+        assert m["reattempt_scheduled_count"] == 0
+        assert "mock" in m["cost_by_source"]
+
+        w_status = client.get("/api/ops/workers/status", headers=auth_headers)
+        assert w_status.status_code == 200
+    finally:
+        app.dependency_overrides.clear()

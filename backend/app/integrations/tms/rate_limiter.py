@@ -1,7 +1,7 @@
-from collections import deque
-from collections.abc import Callable
 import threading
 import time
+from collections import deque
+from collections.abc import Callable
 from typing import Protocol
 
 from redis import Redis

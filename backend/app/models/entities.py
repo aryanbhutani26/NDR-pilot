@@ -5,6 +5,7 @@ from typing import Any
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     Date,
     DateTime,
     ForeignKey,
@@ -171,6 +172,15 @@ class Conversation(Base):
     active_intent: Mapped[str | None] = mapped_column(String(64), nullable=True)
     collected_entities: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     reminder_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    reminder_sent_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_outbound_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_customer_message_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     human_takeover: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
     assigned_operator: Mapped[str | None] = mapped_column(String(128), nullable=True)
     is_eval: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
@@ -178,8 +188,16 @@ class Conversation(Base):
     cost_inr: Mapped[Decimal] = mapped_column(
         Numeric(10, 4), nullable=False, default=Decimal("0.0000")
     )
+    cost_source: Mapped[str] = mapped_column(String(32), nullable=False, default="mock")
     llm_input_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     llm_output_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+    __table_args__ = (
+        CheckConstraint(
+            "reminder_count >= 0 AND reminder_count <= 1",
+            name="ck_conversations_max_one_reminder",
+        ),
+    )
 
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -295,6 +313,7 @@ class ShipmentTimelineEvent(Base):
     )
     event_type: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     actor: Mapped[TimelineActor] = mapped_column(_sa_enum(TimelineActor), nullable=False)
+    operation_ref: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     summary: Mapped[str] = mapped_column(Text, nullable=False)
     metadata_json: Mapped[dict[str, Any]] = mapped_column(
         "metadata", JSONB, nullable=False, default=dict
@@ -320,4 +339,31 @@ class AuditLog(Base):
     details: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
+    )
+
+
+class PollingCheckpoint(Base):
+    """Durable checkpoint and lease lock for background NDR polling workers."""
+
+    __tablename__ = "polling_checkpoints"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    job_name: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="IDLE")
+    last_completed_page: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_ndr_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    total_events_ingested: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    locked_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lock_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_run_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_run_completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )

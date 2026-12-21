@@ -2,8 +2,12 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _default_dataset_path() -> str:
+    return str(Path(__file__).resolve().parents[4] / "delivery_pack_v1" / "ndr_events.jsonl")
 
 
 def _resolve_default_env_file() -> Path:
@@ -38,9 +42,14 @@ class Settings(BaseSettings):
     tms_rate_limit_per_min: int = 30
     tms_max_retries: int = 3
     tms_base_backoff_seconds: float = 0.2
-    ndr_dataset_path: str = str(
-        Path(__file__).resolve().parents[4] / "delivery_pack_v1" / "ndr_events.jsonl"
-    )
+    ndr_dataset_path: str = Field(default_factory=_default_dataset_path)
+
+    @field_validator("ndr_dataset_path", mode="before")
+    @classmethod
+    def _empty_dataset_uses_default(cls, value: str | None) -> str:
+        if not value or not str(value).strip():
+            return _default_dataset_path()
+        return str(value)
 
     # LLM Integration
     llm_mode: Literal["mock", "gemini"] = "mock"

@@ -1,10 +1,10 @@
+import random
+import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
-import random
-import time
 from typing import Any
-import uuid
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -583,7 +583,11 @@ class ReliableTMSService:
         )
 
     def reconcile_operation(
-        self, db: Session, op: TmsOperation, api_key: str
+        self,
+        db: Session,
+        op: TmsOperation,
+        api_key: str,
+        actor: TimelineActor = TimelineActor.SYSTEM,
     ) -> OperationExecutionResult:
         """Reconcile an AMBIGUOUS write conservatively without creating duplicate keys.
 
@@ -621,7 +625,7 @@ class ReliableTMSService:
                 "pincode": remote.address.pincode,
             }
             self._mark_verified(
-                db, shipment, op, reconciled_res, reconciled_raw, reconciled=True
+                db, shipment, op, reconciled_res, reconciled_raw, reconciled=True, actor=actor
             )
             return OperationExecutionResult(
                 verified=True,
@@ -637,7 +641,8 @@ class ReliableTMSService:
                 awb=op.awb,
                 conversation_id=op.conversation_id,
                 event_type="TMS_OP_RECONCILIATION_INCONCLUSIVE",
-                actor=TimelineActor.SYSTEM,
+                actor=actor,
+                operation_ref=op.tms_operation_ref,
                 summary=f"{op.operation_type.value} remains AMBIGUOUS; requires verification",
                 metadata_json={"operation_id": str(op.id)},
             )
@@ -678,7 +683,9 @@ class ReliableTMSService:
             target_fp = op.pre_state.get("target_address_fingerprint") or op.request_payload.get(
                 "address_fingerprint"
             )
-            matches_target = after["status"] == "ADDRESS_UPDATED" and after["address_pincode"] == req_pin
+            matches_target = (
+                after["status"] == "ADDRESS_UPDATED" and after["address_pincode"] == req_pin
+            )
             if target_fp:
                 matches_target = matches_target and after["address_fingerprint"] == target_fp
             if not matches_target:
@@ -731,6 +738,7 @@ class ReliableTMSService:
         tms_res: TMSOperationResult,
         raw_request: dict[str, Any],
         reconciled: bool,
+        actor: TimelineActor = TimelineActor.TMS,
     ) -> None:
         now = self._clock.now()
         op.status = TmsOperationStatus.VERIFIED
@@ -767,7 +775,8 @@ class ReliableTMSService:
                 awb=shipment.awb,
                 conversation_id=op.conversation_id,
                 event_type=event_type,
-                actor=TimelineActor.TMS,
+                actor=actor if reconciled else TimelineActor.TMS,
+                operation_ref=tms_res.operation_ref,
                 summary=f"{op.operation_type.value} verified ({tms_res.operation_ref})",
                 metadata_json={"operation_id": str(op.id), "operation_ref": tms_res.operation_ref},
             )

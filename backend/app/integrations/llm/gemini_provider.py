@@ -22,15 +22,18 @@ class GeminiLLMProvider(LLMProvider):
         current_state: str,
         preferred_language: str | None = None,
     ) -> ExtractedTurn:
-        # Never forward raw phone numbers or credentials to the third-party model
         clean_msg = redact_text(sanitized_message)
         prompt = (
-            "You are an intent and entity parser for an Indian last-mile delivery assistant.\n"
+            "You are a strict JSON parser for an Indian e-commerce NDR delivery chat.\n"
+            "Do NOT invent details not stated by the customer.\n"
+            "Classify language as 'en', 'hi' (Devanagari), 'hinglish', or 'ta' (Tamil).\n"
+            "Relative days: today/aaj=0, tomorrow/kal=1, day after tomorrow/parso=2.\n"
+            "Slots: morning/subah, afternoon/dopahar, evening/shaam.\n"
+            "For address updates, split house/flat+street into line1, nearby place into landmark, "
+            "and pin into pincode.\n"
             f"NDR reason: {reason_code}\n"
-            f"Workflow state: {current_state}\n"
-            f"Hinted language: {preferred_language or 'unknown'}\n"
-            "Extract language (en/hi/hinglish/ta), intent, date/day_offset, slot, "
-            "and address fields (line1, landmark, pincode) if provided by the customer.\n"
+            f"Current workflow state: {current_state}\n"
+            f"Preferred language hint: {preferred_language or 'unknown'}\n"
             f"Customer message: {clean_msg}"
         )
         response = self._client.models.generate_content(
