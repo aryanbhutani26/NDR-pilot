@@ -162,7 +162,7 @@ def scrub_message_for_llm(
 
 
 _GENERIC_URL_RE = re.compile(r"https?://[^\s<>'\"`]+", re.I)
-_TRUSTED_PAYMENT_LINK_RE = re.compile(r"^https://pay\.dellivery\.mock/", re.I)
+_TRUSTED_PAYMENT_LINK_RE = re.compile(r"^https://pay\.dellivery\.(?:mock|example)/", re.I)
 
 
 def sanitize_outbound_reply(reply: str, fallback: str) -> str:

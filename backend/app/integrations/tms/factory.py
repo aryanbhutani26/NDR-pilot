@@ -18,4 +18,4 @@ def build_tms_adapter(
             fault_config=cfg,
             clock=clock,
         )
-    return RealTMSClient(base_url="")
+    return RealTMSClient(base_url=settings.tms_base_url)

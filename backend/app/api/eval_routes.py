@@ -58,6 +58,12 @@ def _ensure_shipment_ingested_for_eval(
     if existing_ship is not None and existing_ndr is not None:
         return
 
+    ndr_dto = container.tms_service.get_latest_ndr_for_awb(api_key, awb)
+    if ndr_dto is not None:
+        container.tms_service._persist_ndr_event(db, ndr_dto)
+        db.commit()
+        return
+
     remote = container.tms_service.get_shipment_from_tms(api_key, awb)
     dto = NDREventDTO(
         ndr_id=remote.latest_ndr_id or f"NDREVAL-{remote.awb}",

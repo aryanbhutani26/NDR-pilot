@@ -120,6 +120,7 @@ class AddressUpdateRequest(BaseModel):
     line1: str = Field(min_length=3)
     landmark: str = Field(min_length=2)
     pincode: str
+    city: str | None = None
 
 
 class PaymentLinkRequest(BaseModel):

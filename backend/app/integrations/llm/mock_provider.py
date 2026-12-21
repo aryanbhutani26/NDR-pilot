@@ -9,6 +9,11 @@ _DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 _TAMIL_RE = re.compile(r"[\u0B80-\u0BFF]")
 _PINCODE_RE = re.compile(r"\b(\d{5,6})\b")
 _ISO_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
+_ROMANIZED_TAMIL_REFUSAL_RE = re.compile(
+    r"\b(?:vendam|venam|venndaam|order\s+pannala|"
+    r"thiruppi\s+anup+unga|thiruppi\s+eduthukonga)\b",
+    re.I,
+)
 
 _HINGLISH_MARKERS = (
     "haan",
@@ -263,8 +268,10 @@ class MockLLMProvider(LLMProvider):
                 "ऑर्डर नहीं किया",
                 "ஆர்டர் செய்யவில்லை",
                 "ரத்து",
+                "வேண்டாம்",
+                "திருப்பி அனுப்ப",
             )
-        ):
+        ) or _ROMANIZED_TAMIL_REFUSAL_RE.search(lower):
             return ExtractedTurn(
                 language=lang,
                 intent="rto",

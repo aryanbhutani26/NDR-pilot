@@ -272,6 +272,12 @@ class ReliableTMSService:
     def get_shipment_from_tms(self, api_key: str, awb: str) -> ShipmentDTO:
         return self._call_with_retry(api_key, lambda: self._adapter.get_shipment(api_key, awb))
 
+    def get_latest_ndr_for_awb(self, api_key: str, awb: str) -> NDREventDTO | None:
+        lookup_fn = getattr(self._adapter, "get_ndr_by_awb", None)
+        if not callable(lookup_fn):
+            return None
+        return self._call_with_retry(api_key, lambda: lookup_fn(api_key, awb))
+
     def schedule_reattempt(
         self,
         db: Session,
@@ -684,21 +690,22 @@ class ReliableTMSService:
                 "address_fingerprint"
             )
             matches_target = (
-                after["status"] == "ADDRESS_UPDATED" and after["address_pincode"] == req_pin
+                after["status"] in {"ADDRESS_UPDATED", "NDR"}
+                and after["address_pincode"] == req_pin
             )
             if target_fp:
                 matches_target = matches_target and after["address_fingerprint"] == target_fp
             if not matches_target:
                 return False
             was_already_same = (
-                pre.get("status") == "ADDRESS_UPDATED"
+                pre.get("status") in {"ADDRESS_UPDATED", "NDR"}
                 and pre.get("address_fingerprint") == after["address_fingerprint"]
             )
             return not was_already_same
 
         if op.operation_type == TmsOperationType.CREATE_PAYMENT_LINK:
             return (
-                after["status"] == "PREPAID_LINK_SENT"
+                after["status"] in {"PREPAID_LINK_SENT", "NDR"}
                 and bool(after["payment_link_url"])
                 and not pre.get("payment_link_url")
             )
@@ -709,7 +716,7 @@ class ReliableTMSService:
         if op.operation_type == TmsOperationType.OPT_OUT:
             return (
                 after["opted_out"] is True
-                and after["status"] == "OPTED_OUT"
+                and after["status"] in {"OPTED_OUT", "NDR"}
                 and pre.get("opted_out") is not True
             )
 

@@ -56,7 +56,7 @@ def test_redis_rate_limiter_hashes_key_and_budgets_requests():
         client.close()
 
 
-def test_real_tms_client_does_not_invent_endpoints():
+def test_real_tms_client_requires_configured_base_url():
     real = RealTMSClient(base_url="")
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(ValueError, match="TMS_BASE_URL"):
         real.list_ndr_events("any-key")

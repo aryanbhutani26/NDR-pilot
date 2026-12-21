@@ -283,6 +283,7 @@ def run_evaluation(
         total_loaded=loaded.total_lines,
         skipped=loaded.skipped,
         cost_alert_threshold_inr=get_settings().cost_alert_threshold_inr,
+        provider=provider,
     )
 
     executed_at = datetime.now(IST)

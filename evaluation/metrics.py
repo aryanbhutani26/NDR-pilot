@@ -76,6 +76,7 @@ def aggregate_metrics(
     skipped: list[SkippedRecord],
     cost_alert_threshold_inr: float = 10.0,
     sensitive_report_leaks: int = 0,
+    provider: str = "mock",
 ) -> EvaluationMetrics:
     """Compute all G1 metrics transparently with zero-denominator guards."""
     evaluated_ok = [r for r in records if not r.replay_failed]
@@ -348,9 +349,20 @@ def aggregate_metrics(
             "total_reminders_sent": total_reminders,
             "duplicate_reminder_violations": dup_reminder_violations,
             "median_resolution_seconds": median_res_seconds,
-            "first_contact_sla_met": sla_met,
-            "first_contact_sla_applicable": len(sla_items),
-            "first_contact_sla_rate": safe_rate(sla_met, len(sla_items)),
+            "synthetic_sla_within_30m_met": sla_met,
+            "synthetic_sla_within_30m_applicable": len(sla_items),
+            "synthetic_sla_within_30m_rate": safe_rate(sla_met, len(sla_items)),
+            "synthetic_sla_provenance": {
+                "synthetic_event_arrival_offset_minutes": 15,
+                "attempted_at_source": "synthetic fixture offset (FrozenClock - 15m)",
+                "first_contacted_at_source": "persisted NdrEvent.first_contacted_at (FrozenClock)",
+                "is_real_world_sla": False,
+                "note": (
+                    "Fixture uses a 15-minute synthetic arrival offset before conversation "
+                    "start; this metric reflects synthetic harness timing and MUST NOT be "
+                    "reported as measured real-world SLA performance."
+                ),
+            },
         },
         "cost": {
             "total_mock_llm_cost_inr": round(float(mock_llm_cost), 4),
@@ -362,6 +374,83 @@ def aggregate_metrics(
             "cost_per_simulated_rescue_inr": cost_per_simulated_rescue,
             "cost_alert_threshold_inr": cost_alert_threshold_inr,
             "conversations_exceeding_cost_threshold": over_threshold,
+        },
+        "metric_provenance": {
+            "action_accuracy": {
+                "classification": "observed_application_execution",
+                "basis": (
+                    "Exact match of ConversationService/policy outcomes "
+                    "against dataset gold.action."
+                ),
+            },
+            "dimensions_and_safety": {
+                "classification": "observed_application_execution",
+                "basis": (
+                    "Deterministic audit of persisted DB conversations, timeline events, "
+                    "and outbound replies."
+                ),
+            },
+            "tms_write_attempts": {
+                "classification": "observed_application_execution",
+                "basis": "Durable TmsOperation rows recorded by ReliableTMSService.",
+            },
+            "tms_verified_writes_and_scheduled_reattempts": {
+                "classification": "deterministic_mock_infrastructure",
+                "basis": (
+                    "Write-back verification and serviceability checks executed against "
+                    "MockTMSClient."
+                ),
+            },
+            "total_mock_llm_cost_inr": {
+                "classification": "deterministic_mock_infrastructure",
+                "basis": "Token rates applied to MockLLMProvider usage counters.",
+            },
+            "total_gemini_cost_inr": {
+                "classification": (
+                    "observed_application_execution"
+                    if provider == "gemini"
+                    else "unavailable_in_dataset"
+                ),
+                "basis": (
+                    "Measured Gemini provider usage counters."
+                    if provider == "gemini"
+                    else "Gemini provider not invoked during offline --provider mock evaluation."
+                ),
+            },
+            "messaging_cost_inr": {
+                "classification": "deterministic_mock_infrastructure",
+                "basis": (
+                    "INR 0.1500 per outbound message rate applied to persisted AGENT messages."
+                ),
+            },
+            "median_resolution_seconds": {
+                "classification": "simulated_evaluation_harness",
+                "basis": (
+                    "Computed under FrozenClock with simulated 30s/turn and 20m "
+                    "no-reply clock advances."
+                ),
+            },
+            "synthetic_sla_within_30m_rate": {
+                "classification": "simulated_evaluation_harness",
+                "basis": (
+                    "Persisted NdrEvent.first_contacted_at minus synthetic attempted_at seeded at "
+                    "FrozenClock - 15m; fixture property, not real-world SLA."
+                ),
+            },
+            "simulated_delivery_outcomes_and_cost": {
+                "classification": "simulated_evaluation_harness",
+                "basis": (
+                    "Optional synthetic rule over scheduled reattempts when "
+                    "--simulate-deliveries is set."
+                ),
+            },
+            "verified_delivery_outcomes_and_cost_per_rescue": {
+                "classification": "unavailable_in_dataset",
+                "basis": (
+                    "Supplied 300-conversation dataset has no courier "
+                    "DELIVERED_RESCUED confirmations."
+                ),
+            },
         },
         "safety": {
             "total_violations": total_safety_violations,

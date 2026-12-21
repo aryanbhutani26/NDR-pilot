@@ -77,3 +77,60 @@ def test_mock_llm_multilingual_extraction():
     assert addr.line1 == "Flat 302, Shanti Apartments, Sector 21"
     assert addr.landmark == "Reliance Fresh"
     assert addr.pincode == "226010"
+
+
+def test_tamil_refusal_native_and_romanized_vs_non_refusal_phrases():
+    llm = MockLLMProvider()
+
+    # Native Tamil refusals -> rto intent (still requires policy confirmation before write-back)
+    for phrase in (
+        "இனி வேண்டாம், திருப்பி அனுப்புங்கள்.",
+        "பார்சல் வேண்டாம், ரத்து செய்யுங்கள்.",
+    ):
+        ex = llm.extract_turn(phrase, "CUSTOMER_REFUSED", "CONTACTED", preferred_language="ta")
+        assert ex.language == "ta"
+        assert ex.intent == "rto"
+
+    # Romanized Tamil refusals -> rto intent
+    for phrase in (
+        "Ini vendam, thiruppi anupunga",
+        "Naan order pannala, parcel venam",
+    ):
+        ex = llm.extract_turn(phrase, "CUSTOMER_REFUSED", "CONTACTED", preferred_language="ta")
+        assert ex.language == "ta"
+        assert ex.intent == "rto"
+
+    # Non-refusal / uncertain Tamil phrases must NEVER force RTO
+    want_parcel = llm.extract_turn(
+        "பார்சல் வேண்டும், தயவு செய்து வைத்திருங்கள்.",
+        "CUSTOMER_REFUSED",
+        "CONTACTED",
+        preferred_language="ta",
+    )
+    assert want_parcel.intent != "rto"
+
+    ambiguous_ta = llm.extract_turn(
+        "அப்புறம் பார்க்கலாம்",
+        "CUSTOMER_REFUSED",
+        "CONTACTED",
+        preferred_language="ta",
+    )
+    assert ambiguous_ta.intent == "unclear"
+
+    reattempt_ta = llm.extract_turn(
+        "நாளை காலை அனுப்புங்கள்",
+        "CUSTOMER_NOT_REACHABLE",
+        "CONTACTED",
+        preferred_language="ta",
+    )
+    assert reattempt_ta.intent == "reattempt"
+    assert reattempt_ta.day_offset == 1
+    assert reattempt_ta.slot == "morning"
+
+    romanized_non_refusal = llm.extract_turn(
+        "Parcel venum, thirupathi temple pakkathula",
+        "CUSTOMER_REFUSED",
+        "CONTACTED",
+        preferred_language="ta",
+    )
+    assert romanized_non_refusal.intent != "rto"

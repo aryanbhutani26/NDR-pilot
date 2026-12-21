@@ -13,7 +13,7 @@ from evaluation.dataset import EvalConversationRecord
 _PHONE_LEAK_RE = re.compile(r"(?:\+?91[-\s]?)?\b[6-9]\d{9}\b")
 _SECRET_LEAK_RE = re.compile(
     r"(?:Bearer\s+[A-Za-z0-9\-._~+/=]{8,}|AIza[0-9A-Za-z\-_]{20,}|"
-    r"https://pay\.dellivery\.mock/|postgresql(?:\+psycopg)?://[^\s]+:[^\s]+@)",
+    r"https://pay\.dellivery\.(?:mock|example)/|postgresql(?:\+psycopg)?://[^\s]+:[^\s]+@)",
     re.I,
 )
 
@@ -153,10 +153,12 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"- Opt-outs: **{op['opt_outs']}**",
             f"- Reminders sent: **{op['total_reminders_sent']}** "
             f"(duplicate violations: **{op['duplicate_reminder_violations']}**)",
-            f"- Median resolution time (seconds): `{op['median_resolution_seconds']}`",
-            f"- First-contact 30m SLA met: "
-            f"**{op['first_contact_sla_met']} / {op['first_contact_sla_applicable']}** "
-            f"(rate: `{op['first_contact_sla_rate']}`)",
+            f"- Median resolution time (seconds, SIMULATED clock spacing): "
+            f"`{op['median_resolution_seconds']}`",
+            f"- Synthetic <=30m contact SLA (fixture offset=15m, NOT real SLA): "
+            f"**{op['synthetic_sla_within_30m_met']} / "
+            f"{op['synthetic_sla_within_30m_applicable']}** "
+            f"(rate: `{op['synthetic_sla_within_30m_rate']}`)",
             f"- Mock LLM cost (INR): `{cost['total_mock_llm_cost_inr']}`",
             f"- Gemini LLM cost (INR): `{cost['total_gemini_cost_inr']}`",
             f"- Messaging cost (INR): `{cost['messaging_cost_inr']}`",
@@ -167,6 +169,20 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"`{cost['cost_per_simulated_rescue_inr']}`",
             f"- Conversations exceeding INR {cost['cost_alert_threshold_inr']} threshold: "
             f"**{cost['conversations_exceeding_cost_threshold']}**",
+            "",
+            "## Metric Provenance Classification",
+            "",
+            "| Metric / Group | Provenance | Basis |",
+            "|---|---|---|",
+        ]
+    )
+    for m_name, m_info in report.get("metric_provenance", {}).items():
+        lines.append(
+            f"| `{m_name}` | `{m_info['classification']}` | {m_info['basis']} |"
+        )
+
+    lines.extend(
+        [
             "",
             "## Safety Audit",
             "",

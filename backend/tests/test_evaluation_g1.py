@@ -389,3 +389,115 @@ def test_eval_deterministic_repeatability(db_session, tmp_path):
     assert run1.report["operational"] == run2.report["operational"]
     assert run1.report["cost"] == run2.report["cost"]
     assert run1.report["safety"] == run2.report["safety"]
+
+
+def test_synthetic_sla_labeling_and_metric_provenance_integrity(db_session, tmp_path):
+    first3 = "\n".join(
+        default_sample_dataset_path().read_text(encoding="utf-8").splitlines()[:3]
+    )
+    ds = tmp_path / "prov3.jsonl"
+    ds.write_text(first3 + "\n", encoding="utf-8")
+
+    out_dir = tmp_path / "reports"
+    res = run_evaluation(
+        provider="mock",
+        dataset_path=ds,
+        db_session=db_session,
+        output_dir=out_dir,
+        output_prefix="prov_check",
+        write_reports=True,
+    )
+    op = res.report["operational"]
+    assert "first_contact_sla_rate" not in op
+    assert "first_contact_sla_met" not in op
+    assert op["synthetic_sla_within_30m_applicable"] == 3
+    assert op["synthetic_sla_provenance"]["synthetic_event_arrival_offset_minutes"] == 15
+    assert op["synthetic_sla_provenance"]["is_real_world_sla"] is False
+
+    prov = res.report["metric_provenance"]
+    classes = {item["classification"] for item in prov.values()}
+    assert classes == {
+        "observed_application_execution",
+        "deterministic_mock_infrastructure",
+        "simulated_evaluation_harness",
+        "unavailable_in_dataset",
+    }
+    assert prov["median_resolution_seconds"]["classification"] == "simulated_evaluation_harness"
+    assert (
+        prov["synthetic_sla_within_30m_rate"]["classification"]
+        == "simulated_evaluation_harness"
+    )
+    assert prov["total_mock_llm_cost_inr"]["classification"] == "deterministic_mock_infrastructure"
+    assert prov["total_gemini_cost_inr"]["classification"] == "unavailable_in_dataset"
+    assert (
+        prov["verified_delivery_outcomes_and_cost_per_rescue"]["classification"]
+        == "unavailable_in_dataset"
+    )
+
+    md_text = res.md_path.read_text(encoding="utf-8")
+    assert "NOT real SLA" in md_text
+    assert "## Metric Provenance Classification" in md_text
+
+
+def test_uncertain_tamil_never_forces_rto_and_conv216_requires_confirmation(
+    db_session, sample_ndr_events, frozen_monday_clock
+):
+    from app.integrations.tms import MockFaultConfig, MockTMSClient
+
+    BrandConfigService().seed_pilot_brands(db_session)
+    ev = sample_ndr_events[0].model_copy(
+        update={
+            "awb": "DLVTAMIL999",
+            "ndr_id": "NDRTAMIL999",
+            "reason_code": NdrReasonCode.CUSTOMER_REFUSED.value,
+            "customer": sample_ndr_events[0].customer.model_copy(
+                update={"preferred_language": "ta"}
+            ),
+        }
+    )
+    mock_tms = MockTMSClient(
+        events=[ev],
+        fault_config=MockFaultConfig(rate_limit_per_min=500),
+        clock=frozen_monday_clock,
+    )
+    tms_svc = ReliableTMSService(
+        adapter=mock_tms,
+        rate_limiter=InMemoryRateLimiter(max_requests=500, sleep_fn=lambda _: None),
+        clock=frozen_monday_clock,
+        sleep_fn=lambda _: None,
+    )
+    tms_svc.ingest_all_ndr_events(db_session, "eval-k")
+    conv_svc = ConversationService(tms_svc, MockLLMProvider(), clock=frozen_monday_clock)
+
+    c = conv_svc.start_conversation(db_session, "DLVTAMIL999", "eval-k")
+    # Uncertain Tamil must stay in clarification / escalation, NEVER write RTO
+    unclear_out = conv_svc.handle_customer_message(
+        db_session, c.conversation_id, "அப்புறம் பார்க்கலாம்", "eval-k"
+    )
+    assert unclear_out.action_executed is None
+    assert (
+        db_session.scalar(
+            select(func.count(TmsOperation.id)).where(TmsOperation.awb == "DLVTAMIL999")
+        )
+        == 0
+    )
+
+    # Clear Tamil refusal asks for explicit confirmation BEFORE executing RTO
+    ask_confirm = conv_svc.handle_customer_message(
+        db_session, c.conversation_id, "இனி வேண்டாம், திருப்பி அனுப்புங்கள்.", "eval-k"
+    )
+    assert ask_confirm.state == ConversationState.AWAITING_CONFIRMATION
+    assert ask_confirm.action_executed is None
+    assert (
+        db_session.scalar(
+            select(func.count(TmsOperation.id)).where(TmsOperation.awb == "DLVTAMIL999")
+        )
+        == 0
+    )
+
+    confirmed = conv_svc.handle_customer_message(
+        db_session, c.conversation_id, "ஆம், சரி.", "eval-k"
+    )
+    assert confirmed.state == ConversationState.RESOLVED
+    assert confirmed.action_executed == "rto"
+    assert confirmed.tms_verified is True

@@ -38,6 +38,7 @@ class Settings(BaseSettings):
 
     # TMS Integration
     tms_mode: Literal["mock", "real"] = "mock"
+    tms_base_url: str = "https://d2fx6o52qv8n2b.cloudfront.net"
     tms_api_key: str = Field(default="sandbox-dev-key-local", repr=False)
     tms_rate_limit_per_min: int = 30
     tms_max_retries: int = 3
