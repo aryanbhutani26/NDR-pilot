@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+
+# Environment & Secrets
+.env
+.env.local
+
+# Logs & Reports
+*.log
+evaluation/reports/*.json
+evaluation/reports/*.md
+
+# OS
+.DS_Store
