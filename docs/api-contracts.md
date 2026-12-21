@@ -47,6 +47,8 @@ Disabled by default (`404 Not Found` when `ENABLE_EVAL_API=false`). `tms_api_key
 ## 3. Operations Console APIs (Bearer Auth Required)
 All `/api/ops/*` routes require `Authorization: Bearer <OPS_API_TOKEN>` (`401 Unauthorized` otherwise). Raw phone numbers are never returned (`customer_phone_masked` only).
 
+> **Deployment Note (CORS & Session Auth):** Local development relies on Vite's `/api` and `/health` proxy (`http://127.0.0.1:8000`). Cross-origin production deployments require configurable `CORSMiddleware` (`CORS_ORIGINS`) and migrating from the shared pilot `OPS_API_TOKEN` to per-operator short-lived session auth (`HttpOnly` cookie / OIDC JWT).
+
 - `GET /api/ops/metrics`: Live PostgreSQL operational KPIs, RTO rate, distinct `reattempt_scheduled_count` vs `rescued_delivered_count`, 30-minute SLA rate, median resolution time, INR cost breakdown (`cost_by_source`: `mock` vs `gemini`), and `cost_threshold_exceeded` alert flag.
 - `GET /api/ops/shipments`: Paginated shipment list with filters (`awb`, `reason_code`, `language`, `status`, `brand`, `date_from`, `date_to`, `page`, `page_size`).
 - `GET /api/ops/shipments/{awb}`: Shipment summary, TMS operations, append-only timeline, and conversations.
