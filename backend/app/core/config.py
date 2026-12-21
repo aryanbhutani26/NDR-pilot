@@ -1,0 +1,64 @@
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _resolve_default_env_file() -> Path:
+    repo_root_env = Path(__file__).resolve().parents[3] / ".env"
+    if repo_root_env.exists():
+        return repo_root_env
+    return Path(".env")
+
+
+class Settings(BaseSettings):
+    """Centralized application settings loaded from environment variables."""
+
+    model_config = SettingsConfigDict(
+        env_file=_resolve_default_env_file(),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_name: str = "Dellivery NDR Rescue"
+    app_env: str = "development"
+    log_level: str = "INFO"
+    default_timezone: str = "Asia/Kolkata"
+
+    # Primary Database (PostgreSQL) & Redis
+    database_url: str = "postgresql+psycopg://aryan@localhost:5432/dellivery_ndr"
+    test_database_url: str = "postgresql+psycopg://aryan@localhost:5432/dellivery_ndr_test"
+    redis_url: str = "redis://localhost:6379/0"
+
+    # TMS Integration
+    tms_mode: Literal["mock", "real"] = "mock"
+    tms_api_key: str = Field(default="sandbox-dev-key-local", repr=False)
+    tms_rate_limit_per_min: int = 30
+    tms_max_retries: int = 3
+    tms_base_backoff_seconds: float = 0.2
+    ndr_dataset_path: str = str(
+        Path(__file__).resolve().parents[4] / "delivery_pack_v1" / "ndr_events.jsonl"
+    )
+
+    # LLM Integration
+    llm_mode: Literal["mock", "gemini"] = "mock"
+    gemini_api_key: str = Field(default="", repr=False)
+    gemini_model: str = "gemini-2.5-flash"
+
+    # Evaluation API Gate (disabled by default outside eval environments)
+    enable_eval_api: bool = False
+
+    # Operations Console Auth
+    ops_auth_secret: str = Field(default="change-this-ops-secret", repr=False)
+    ops_api_token: str = Field(default="dev-ops-token-change-me", repr=False)
+
+    # Business Metrics & SLA Thresholds
+    cost_alert_threshold_inr: float = 10.0
+    sla_contact_minutes: int = 30
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

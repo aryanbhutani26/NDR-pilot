@@ -1,0 +1,73 @@
+from google import genai
+from google.genai import types
+
+from app.core.pii import redact_text
+from app.integrations.llm.base import LLMProvider
+from app.integrations.llm.schemas import ExtractedTurn, LLMUsage, ReplyGenerationRequest
+
+
+class GeminiLLMProvider(LLMProvider):
+    """Gemini API provider with strict PII scrubbing and Pydantic-validated JSON output."""
+
+    def __init__(self, api_key: str, model: str = "gemini-2.5-flash") -> None:
+        if not api_key:
+            raise ValueError("GEMINI_API_KEY must be set when LLM_MODE=gemini")
+        self._client = genai.Client(api_key=api_key)
+        self._model = model
+
+    def extract_turn(
+        self,
+        sanitized_message: str,
+        reason_code: str,
+        current_state: str,
+        preferred_language: str | None = None,
+    ) -> ExtractedTurn:
+        # Never forward raw phone numbers or credentials to the third-party model
+        clean_msg = redact_text(sanitized_message)
+        prompt = (
+            "You are an intent and entity parser for an Indian last-mile delivery assistant.\n"
+            f"NDR reason: {reason_code}\n"
+            f"Workflow state: {current_state}\n"
+            f"Hinted language: {preferred_language or 'unknown'}\n"
+            "Extract language (en/hi/hinglish/ta), intent, date/day_offset, slot, "
+            "and address fields (line1, landmark, pincode) if provided by the customer.\n"
+            f"Customer message: {clean_msg}"
+        )
+        response = self._client.models.generate_content(
+            model=self._model,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                temperature=0.0,
+                response_mime_type="application/json",
+                response_schema=ExtractedTurn,
+            ),
+        )
+        parsed = ExtractedTurn.model_validate_json(response.text)
+        usage_meta = getattr(response, "usage_metadata", None)
+        if usage_meta is not None:
+            parsed.usage = LLMUsage(
+                input_tokens=getattr(usage_meta, "prompt_token_count", 0) or 0,
+                output_tokens=getattr(usage_meta, "candidates_token_count", 0) or 0,
+            )
+        return parsed
+
+    def generate_reply(self, request: ReplyGenerationRequest) -> tuple[str, int, int]:
+        prompt = (
+            "Write a short, polite, customer-facing delivery chat message.\n"
+            "Rules: Never offer discounts, refunds, or free delivery. "
+            "Never ask for or repeat phone numbers.\n"
+            f"Language: {request.language}\n"
+            f"Brand: {request.brand} (tone: {request.brand_tone})\n"
+            f"NDR reason: {request.reason_code}\n"
+            f"COD amount: INR {request.cod_amount}\n"
+            f"Instruction: {redact_text(request.workflow_instruction)}\n"
+        )
+        response = self._client.models.generate_content(
+            model=self._model,
+            contents=prompt,
+            config=types.GenerateContentConfig(temperature=0.2),
+        )
+        usage_meta = getattr(response, "usage_metadata", None)
+        in_tok = getattr(usage_meta, "prompt_token_count", 0) or 0 if usage_meta else 0
+        out_tok = getattr(usage_meta, "candidates_token_count", 0) or 0 if usage_meta else 0
+        return (response.text or "").strip(), in_tok, out_tok
