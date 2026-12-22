@@ -57,6 +57,7 @@ from app.schemas.api import (
     WorkerStatusResponse,
 )
 from app.workers.outreach_worker import OutreachWorker
+from app.workers.runner import run_worker_cycle
 
 _bearer = HTTPBearer(auto_error=False)
 OPS_SESSION_COOKIE = "ndr_ops_session"
@@ -881,3 +882,19 @@ def list_outreach_jobs(
         )
         for j in rows
     ]
+
+
+@router.post("/workers/run-once")
+def run_worker_cycle_ops(
+    db: Session = Depends(get_db),
+    container: RuntimeContainer = Depends(get_runtime_container),
+) -> dict[str, object]:
+    """Trigger one full poll -> outreach -> reminder -> reconciliation cycle on demand."""
+    summary = run_worker_cycle(
+        db=db,
+        container=container,
+        max_pages=5,
+        max_outreach_batches=5,
+        batch_size=container.settings.outreach_batch_size,
+    )
+    return {"ok": True, **summary}

@@ -485,6 +485,7 @@ def test_controlled_ops_outreach_api_metrics_and_no_pii_leakage(
             assert pii not in combined_text
     finally:
         app.dependency_overrides.clear()
+        get_settings.cache_clear()
 
 
 def test_gemini_rate_limit_wait_and_batch_of_20_execution():

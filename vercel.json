@@ -22,5 +22,13 @@
     { "source": "/docs", "destination": { "service": "backend" } },
     { "source": "/openapi.json", "destination": { "service": "backend" } },
     { "source": "/(.*)", "destination": { "service": "frontend" } }
-  ]
+  ],
+  "schedules": {
+    "ndr-worker-cycle": {
+      "schedule": "*/15 * * * *",
+      "timezone": "Asia/Kolkata",
+      "path": "/api/cron/worker-cycle",
+      "requestMethod": "POST"
+    }
+  }
 }

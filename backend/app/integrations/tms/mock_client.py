@@ -231,6 +231,16 @@ class MockTMSClient(TMSAdapter):
                 raise TMSNotFoundError(f"Shipment {awb} not found")
             return shipment.model_copy(deep=True)
 
+    def get_ndr_by_awb(self, api_key: str, awb: str) -> NDREventDTO | None:
+        with self._lock:
+            self._enforce_rate_limit(api_key)
+            self._maybe_inject_read_500()
+            matching = [ev for ev in self._events if ev.awb == awb]
+            if not matching:
+                return None
+            latest = max(matching, key=lambda ev: (ev.attempted_at, ev.attempt_no))
+            return latest.model_copy(deep=True)
+
     def check_pincode(self, api_key: str, pincode: str) -> PincodeCheckDTO:
         with self._lock:
             self._enforce_rate_limit(api_key)

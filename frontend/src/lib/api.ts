@@ -8,6 +8,7 @@ import type {
   ShipmentDetailResponse,
   ShipmentSummaryDTO,
   TmsOperationDTO,
+  WorkerCycleRunResponse,
   WorkerStatusResponse,
   ConversationSummaryDTO,
 } from "@/types/ops";
@@ -203,6 +204,12 @@ export const opsApi = {
 
   getWorkerStatus: (token: string) =>
     requestJson<WorkerStatusResponse>("/api/ops/workers/status", { token }),
+
+  runWorkerCycle: (token: string) =>
+    requestJson<WorkerCycleRunResponse>("/api/ops/workers/run-once", {
+      method: "POST",
+      token,
+    }),
 
   createOpsSession: (operatorId: string, token: string) =>
     requestJson<{ authenticated: boolean; operator_id: string | null }>(

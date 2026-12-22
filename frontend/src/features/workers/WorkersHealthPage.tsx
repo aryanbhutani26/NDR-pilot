@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { RefreshCw } from "lucide-react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Play, RefreshCw } from "lucide-react";
 import { Link } from "react-router-dom";
 import { ErrorState, LoadingState } from "@/components/shared/QueryStates";
 import { TmsOperationStatusBadge } from "@/components/shared/StatusBadge";
@@ -24,6 +24,7 @@ const POLLER_STATUS_TONE: Record<string, BadgeTone> = {
 export function WorkersHealthPage() {
   const { session } = useAuth();
   const token = session?.token ?? "";
+  const queryClient = useQueryClient();
   const [opStatusFilter, setOpStatusFilter] = useState<string>("AMBIGUOUS");
 
   const healthQuery = useQuery({
@@ -37,6 +38,16 @@ export function WorkersHealthPage() {
     queryFn: () => opsApi.getWorkerStatus(token),
     enabled: Boolean(token),
     refetchInterval: DEFAULT_POLL_INTERVAL_MS,
+  });
+
+  const runCycleMutation = useMutation({
+    mutationFn: () => opsApi.runWorkerCycle(token),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["ops-worker-status"] });
+      queryClient.invalidateQueries({ queryKey: ["ops-metrics"] });
+      queryClient.invalidateQueries({ queryKey: ["ops-shipments"] });
+      queryClient.invalidateQueries({ queryKey: ["ops-conversations"] });
+    },
   });
 
   const opsQuery = useQuery({
@@ -69,19 +80,48 @@ export function WorkersHealthPage() {
             operations returned by the API.
           </p>
         </div>
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() => {
-            healthQuery.refetch();
-            workerQuery.refetch();
-            opsQuery.refetch();
-          }}
-        >
-          <RefreshCw className="h-3.5 w-3.5" />
-          Refresh
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={runCycleMutation.isPending}
+            onClick={() => runCycleMutation.mutate()}
+          >
+            <Play className="h-3.5 w-3.5" />
+            {runCycleMutation.isPending ? "Running Sync & Outreach..." : "Sync & Outreach Now"}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              healthQuery.refetch();
+              workerQuery.refetch();
+              opsQuery.refetch();
+            }}
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Refresh
+          </Button>
+        </div>
       </div>
+
+      {runCycleMutation.isError && (
+        <div className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+          Sync failed:{" "}
+          {runCycleMutation.error instanceof Error
+            ? runCycleMutation.error.message
+            : "Unknown error"}
+        </div>
+      )}
+
+      {runCycleMutation.data && (
+        <div className="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
+          Worker cycle completed: ingested {runCycleMutation.data.poller.events_created} new
+          NDRs, initiated {runCycleMutation.data.outreach.dispatched_count} outreach jobs, sent{" "}
+          {runCycleMutation.data.reminders.reminders_sent} reminders, reconciled{" "}
+          {runCycleMutation.data.reconciliation.verified} operations.
+        </div>
+      )}
 
       {/* System Dependencies & Poller Checkpoint */}
       <div className="grid gap-4 md:grid-cols-2">

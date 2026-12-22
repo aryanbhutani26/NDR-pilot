@@ -196,3 +196,33 @@ export interface WorkerStatusResponse {
   failed_operations_count: number;
   eligible_reminders_count: number;
 }
+
+export interface WorkerCycleRunResponse {
+  ok: boolean;
+  poller: {
+    acquired: boolean;
+    pages_fetched: number;
+    events_created: number;
+    completed_full_sweep: boolean;
+  };
+  outreach: {
+    batches_run: number;
+    batch_size: number;
+    jobs_created: number;
+    dispatched_count: number;
+    skipped_count: number;
+    db_only_count: number;
+    provider_accepted_count: number;
+    delivered_count: number;
+  };
+  reminders: {
+    evaluated: number;
+    reminders_sent: number;
+    handed_to_ops: number;
+  };
+  reconciliation: {
+    checked: number;
+    verified: number;
+    still_ambiguous: number;
+  };
+}

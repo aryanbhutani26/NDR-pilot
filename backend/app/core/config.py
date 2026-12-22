@@ -83,6 +83,8 @@ class Settings(BaseSettings):
     # Operations Console Auth & CORS
     ops_auth_secret: str = Field(default="change-this-ops-secret", repr=False)
     ops_api_token: str = Field(default="dev-ops-token-change-me", repr=False)
+    cron_secret: str = Field(default="", repr=False)
+    tms_webhook_secret: str = Field(default="", repr=False)
     cors_origins: str = ""
 
     @model_validator(mode="after")
