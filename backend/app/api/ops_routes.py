@@ -1,11 +1,15 @@
+import base64
+import hashlib
 import hmac
+import json
+import time
 import uuid
 from datetime import date, datetime, timedelta
 from datetime import time as dt_time
 from decimal import Decimal
 from statistics import median
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -32,6 +36,8 @@ from app.schemas.api import (
     OperatorActionRequest,
     OperatorReplyRequest,
     OpsMetricsResponse,
+    OpsSessionLoginRequest,
+    OpsSessionResponse,
     PaginatedConversationsResponse,
     PaginatedShipmentsResponse,
     ShipmentDetailResponse,
@@ -42,17 +48,135 @@ from app.schemas.api import (
 )
 
 _bearer = HTTPBearer(auto_error=False)
+OPS_SESSION_COOKIE = "ndr_ops_session"
+_SESSION_TTL_SECONDS = 86400
+
+
+def _sign_session_cookie(
+    operator_id: str, secret: str, ttl_seconds: int = _SESSION_TTL_SECONDS
+) -> str:
+    payload = {"sub": operator_id, "exp": int(time.time()) + ttl_seconds}
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    sig = hmac.new(secret.encode("utf-8"), b64.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{b64}.{sig}"
+
+
+def _verify_session_cookie(raw_cookie: str | None, secret: str) -> str | None:
+    if not raw_cookie or "." not in raw_cookie:
+        return None
+    b64, sig = raw_cookie.rsplit(".", 1)
+    expected_sig = hmac.new(
+        secret.encode("utf-8"), b64.encode("ascii"), hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(sig, expected_sig):
+        return None
+    try:
+        padded = b64 + "=" * (-len(b64) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        sub = str(payload.get("sub", "")).strip()
+        exp = int(payload.get("exp", 0))
+    except Exception:
+        return None
+    if not sub or exp <= int(time.time()):
+        return None
+    return sub
+
+
+def _is_https_request(request: Request) -> bool:
+    return (
+        request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto", "").lower() == "https"
+    )
 
 
 def _require_ops_auth(
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
 ) -> None:
-    expected = get_settings().ops_api_token
-    if credentials is None or not hmac.compare_digest(credentials.credentials, expected):
+    settings = get_settings()
+    if credentials is not None and hmac.compare_digest(
+        credentials.credentials, settings.ops_api_token
+    ):
+        return
+    cookie_operator = _verify_session_cookie(
+        request.cookies.get(OPS_SESSION_COOKIE), settings.ops_auth_secret
+    )
+    if cookie_operator is not None:
+        return
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid or missing operations bearer token",
+    )
+
+
+auth_router = APIRouter(prefix="/api/ops/auth", tags=["operations-auth"])
+
+
+@auth_router.post("/session", response_model=OpsSessionResponse)
+def create_ops_session(
+    payload: OpsSessionLoginRequest,
+    request: Request,
+    response: Response,
+) -> OpsSessionResponse:
+    """Exchange OPS_API_TOKEN once for an HttpOnly HMAC-signed session cookie."""
+    settings = get_settings()
+    clean_operator = payload.operator_id.strip()
+    if not clean_operator:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Operator ID is required"
+        )
+    if not hmac.compare_digest(payload.token.strip(), settings.ops_api_token):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or missing operations bearer token",
+            detail="Invalid operations bearer token",
         )
+    signed = _sign_session_cookie(clean_operator, settings.ops_auth_secret)
+    response.set_cookie(
+        key=OPS_SESSION_COOKIE,
+        value=signed,
+        max_age=_SESSION_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=_is_https_request(request),
+        path="/",
+    )
+    return OpsSessionResponse(authenticated=True, operator_id=clean_operator)
+
+
+@auth_router.get("/session", response_model=OpsSessionResponse)
+def get_ops_session(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
+) -> OpsSessionResponse:
+    """Verify and restore an existing operator session across page refreshes."""
+    settings = get_settings()
+    operator_id = _verify_session_cookie(
+        request.cookies.get(OPS_SESSION_COOKIE), settings.ops_auth_secret
+    )
+    if operator_id is not None:
+        return OpsSessionResponse(authenticated=True, operator_id=operator_id)
+    if credentials is not None and hmac.compare_digest(
+        credentials.credentials, settings.ops_api_token
+    ):
+        return OpsSessionResponse(authenticated=True, operator_id="ops-token")
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="No active operator session",
+    )
+
+
+@auth_router.delete("/session", response_model=OpsSessionResponse)
+def delete_ops_session(request: Request, response: Response) -> OpsSessionResponse:
+    """Clear the HttpOnly operator session cookie."""
+    response.delete_cookie(
+        key=OPS_SESSION_COOKIE,
+        path="/",
+        httponly=True,
+        samesite="lax",
+        secure=_is_https_request(request),
+    )
+    return OpsSessionResponse(authenticated=False, operator_id=None)
 
 
 router = APIRouter(

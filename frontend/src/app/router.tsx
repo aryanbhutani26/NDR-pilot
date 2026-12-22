@@ -11,7 +11,15 @@ import { WorkersHealthPage } from "@/features/workers/WorkersHealthPage";
 import { useAuth } from "@/hooks/useAuth";
 
 export function AppRoutes() {
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, isCheckingSession } = useAuth();
+
+  if (isCheckingSession) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-100 text-sm text-slate-600">
+        Restoring operator session...
+      </div>
+    );
+  }
 
   if (!isAuthenticated) {
     return <OperatorSignInView />;

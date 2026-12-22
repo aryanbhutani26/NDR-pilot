@@ -8,7 +8,8 @@ export interface OperatorSession {
 export interface AuthContextValue {
   session: OperatorSession | null;
   isAuthenticated: boolean;
-  signIn: (operatorId: string, token: string) => void;
+  isCheckingSession: boolean;
+  signIn: (operatorId: string, token: string) => Promise<void>;
   signOut: () => void;
 }
 

@@ -1,5 +1,6 @@
-import { useCallback, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { AuthContext, type AuthContextValue, type OperatorSession } from "@/hooks/auth-context";
+import { opsApi } from "@/lib/api";
 
 export function AuthProvider({
   children,
@@ -8,30 +9,64 @@ export function AuthProvider({
   children: ReactNode;
   initialSession?: OperatorSession | null;
 }) {
-  // Operator credentials remain in memory only; never persisted to localStorage or sessionStorage.
+  // Raw bearer tokens are never persisted to localStorage/sessionStorage;
+  // browser refreshes restore sessions cleanly via the backend HttpOnly HMAC cookie.
   const [session, setSession] = useState<OperatorSession | null>(initialSession);
+  const [isCheckingSession, setIsCheckingSession] = useState<boolean>(initialSession === null);
 
-  const signIn = useCallback((operatorId: string, token: string) => {
+  useEffect(() => {
+    if (initialSession !== null) {
+      setIsCheckingSession(false);
+      return;
+    }
+    let active = true;
+    opsApi
+      .getOpsSession()
+      .then((res) => {
+        if (!active) return;
+        if (res?.authenticated && res.operator_id) {
+          setSession({ operatorId: res.operator_id, token: "__cookie_session__" });
+        }
+      })
+      .catch(() => {
+        // No active session cookie; show sign-in view
+      })
+      .finally(() => {
+        if (active) setIsCheckingSession(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [initialSession]);
+
+  const signIn = useCallback(async (operatorId: string, token: string) => {
     const cleanOperator = operatorId.trim();
     const cleanToken = token.trim();
     if (!cleanOperator || !cleanToken) {
       return;
     }
-    setSession({ operatorId: cleanOperator, token: cleanToken });
+    const res = await opsApi.createOpsSession(cleanOperator, cleanToken);
+    const usesCookie = Boolean(res?.authenticated && res?.operator_id);
+    setSession({
+      operatorId: usesCookie && res.operator_id ? res.operator_id : cleanOperator,
+      token: usesCookie ? "__cookie_session__" : cleanToken,
+    });
   }, []);
 
   const signOut = useCallback(() => {
     setSession(null);
+    opsApi.deleteOpsSession().catch(() => undefined);
   }, []);
 
   const value = useMemo<AuthContextValue>(
     () => ({
       session,
       isAuthenticated: Boolean(session?.operatorId && session?.token),
+      isCheckingSession,
       signIn,
       signOut,
     }),
-    [session, signIn, signOut],
+    [session, isCheckingSession, signIn, signOut],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

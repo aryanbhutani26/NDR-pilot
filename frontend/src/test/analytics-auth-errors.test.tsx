@@ -80,7 +80,7 @@ describe("Analytics, in-memory auth, and timeout/error states", () => {
       </AppProviders>,
     );
 
-    expect(screen.getByText(/Start Operator Session/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Start Operator Session/i)).toBeInTheDocument();
 
     await user.type(screen.getByLabelText("Operator ID"), "fatima.ops");
     await user.type(screen.getByLabelText("Operations Bearer Token"), "secret-pilot-token");
@@ -89,6 +89,47 @@ describe("Analytics, in-memory auth, and timeout/error states", () => {
     await waitFor(() => expect(screen.getByText("Operations Overview")).toBeInTheDocument());
     expect(window.localStorage.length).toBe(0);
     expect(window.sessionStorage.length).toBe(0);
+  });
+
+  it("restores authenticated operator session across page refresh via HttpOnly session endpoint", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/ops/auth/session")) {
+        return new Response(
+          JSON.stringify({ authenticated: true, operator_id: "aryan.ops" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/health")) {
+        return new Response(
+          JSON.stringify({
+            status: "ok",
+            database: "connected",
+            redis: "connected",
+            tms_mode: "mock",
+            llm_mode: "mock",
+            eval_api_enabled: false,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify(SAMPLE_METRICS), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <AppProviders>
+        <MemoryRouter initialEntries={["/"]}>
+          <AppRoutes />
+        </MemoryRouter>
+      </AppProviders>,
+    );
+
+    await waitFor(() => expect(screen.getByText("Operations Overview")).toBeInTheDocument());
+    expect(screen.getByText("aryan.ops")).toBeInTheDocument();
   });
 
   it("renders analytics with separate rescued vs scheduled counts and cost alert", async () => {

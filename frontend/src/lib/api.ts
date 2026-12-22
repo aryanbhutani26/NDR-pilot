@@ -45,7 +45,7 @@ function buildUrl(path: string, params?: Record<string, string | number | boolea
 async function requestJson<T>(
   path: string,
   options: {
-    method?: "GET" | "POST";
+    method?: "GET" | "POST" | "DELETE";
     token?: string;
     params?: Record<string, string | number | boolean | undefined>;
     body?: unknown;
@@ -60,7 +60,7 @@ async function requestJson<T>(
   if (options.body !== undefined) {
     headers["Content-Type"] = "application/json";
   }
-  if (options.token) {
+  if (options.token && options.token !== "__cookie_session__") {
     headers["Authorization"] = `Bearer ${options.token}`;
   }
 
@@ -68,6 +68,7 @@ async function requestJson<T>(
     const response = await fetch(buildUrl(path, options.params), {
       method: options.method ?? "GET",
       headers,
+      credentials: API_BASE_URL ? "include" : "same-origin",
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
       signal: controller.signal,
     });
@@ -202,4 +203,24 @@ export const opsApi = {
 
   getWorkerStatus: (token: string) =>
     requestJson<WorkerStatusResponse>("/api/ops/workers/status", { token }),
+
+  createOpsSession: (operatorId: string, token: string) =>
+    requestJson<{ authenticated: boolean; operator_id: string | null }>(
+      "/api/ops/auth/session",
+      {
+        method: "POST",
+        body: { operator_id: operatorId, token },
+      },
+    ),
+
+  getOpsSession: () =>
+    requestJson<{ authenticated: boolean; operator_id: string | null }>(
+      "/api/ops/auth/session",
+    ),
+
+  deleteOpsSession: () =>
+    requestJson<{ authenticated: boolean; operator_id: string | null }>(
+      "/api/ops/auth/session",
+      { method: "DELETE" },
+    ),
 };

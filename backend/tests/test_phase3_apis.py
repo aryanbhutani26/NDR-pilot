@@ -207,3 +207,48 @@ def test_ops_api_auth_shipments_conversations_takeover_and_live_metrics(
         assert w_status.status_code == 200
     finally:
         app.dependency_overrides.clear()
+
+
+def test_ops_httponly_cookie_session_persists_without_bearer_header(
+    db_session, monkeypatch, frozen_monday_clock, sample_ndr_events
+):
+    client, _, _ = _configure_test_app(
+        db_session,
+        monkeypatch,
+        enable_eval=False,
+        frozen_monday_clock=frozen_monday_clock,
+        sample_ndr_events=sample_ndr_events,
+    )
+    try:
+        # Unauthenticated session restore returns 401
+        assert client.get("/api/ops/auth/session").status_code == 401
+
+        # Wrong token rejected at login
+        bad = client.post(
+            "/api/ops/auth/session",
+            json={"operator_id": "aryan.ops", "token": "wrong-token"},
+        )
+        assert bad.status_code == 401
+
+        # Valid token sets HttpOnly signed session cookie
+        login = client.post(
+            "/api/ops/auth/session",
+            json={"operator_id": "aryan.ops", "token": "test-ops-secret-token"},
+        )
+        assert login.status_code == 200
+        assert login.json() == {"authenticated": True, "operator_id": "aryan.ops"}
+        assert "ndr_ops_session" in client.cookies
+
+        # Refresh check & ops route succeed via cookie without Bearer header
+        restore = client.get("/api/ops/auth/session")
+        assert restore.status_code == 200
+        assert restore.json() == {"authenticated": True, "operator_id": "aryan.ops"}
+        assert client.get("/api/ops/metrics").status_code == 200
+
+        # Sign out clears cookie
+        logout = client.delete("/api/ops/auth/session")
+        assert logout.status_code == 200
+        assert client.get("/api/ops/auth/session").status_code == 401
+        assert client.get("/api/ops/metrics").status_code == 401
+    finally:
+        app.dependency_overrides.clear()

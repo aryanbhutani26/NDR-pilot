@@ -6,7 +6,7 @@ from fastapi.responses import JSONResponse
 from redis import Redis
 from sqlalchemy import text
 
-from app.api import eval_router, ops_router
+from app.api import eval_router, ops_auth_router, ops_router
 from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.core.logging import configure_logging, get_logger
@@ -23,6 +23,7 @@ app = FastAPI(
     redoc_url=None,
 )
 
+app.include_router(ops_auth_router)
 app.include_router(ops_router)
 app.include_router(eval_router)
 

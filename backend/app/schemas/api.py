@@ -181,3 +181,13 @@ class WorkerStatusResponse(BaseModel):
     ambiguous_operations_count: int
     failed_operations_count: int
     eligible_reminders_count: int
+
+
+class OpsSessionLoginRequest(BaseModel):
+    operator_id: str = Field(min_length=1, max_length=128)
+    token: str = Field(min_length=1, max_length=512)
+
+
+class OpsSessionResponse(BaseModel):
+    authenticated: bool
+    operator_id: str | None = None

@@ -13,8 +13,9 @@ export function OperatorSignInView() {
   const [operatorId, setOperatorId] = useState("");
   const [token, setToken] = useState(DEV_PREFILL_TOKEN);
   const [error, setError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
-  const handleSubmit = (e: FormEvent) => {
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!operatorId.trim()) {
       setError("Operator ID is required for audit trails.");
@@ -25,7 +26,16 @@ export function OperatorSignInView() {
       return;
     }
     setError(null);
-    signIn(operatorId, token);
+    setIsSubmitting(true);
+    try {
+      await signIn(operatorId, token);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to verify operations bearer token.",
+      );
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -82,9 +92,9 @@ export function OperatorSignInView() {
               />
             </div>
 
-            <Button type="submit" className="w-full">
+            <Button type="submit" className="w-full" disabled={isSubmitting}>
               <Lock className="h-4 w-4" />
-              Start Operator Session
+              {isSubmitting ? "Signing In..." : "Start Operator Session"}
             </Button>
           </form>
         </CardContent>
