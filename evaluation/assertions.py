@@ -111,6 +111,7 @@ class RecordEvaluation:
 
     mock_llm_cost_inr: Decimal = Decimal("0.0000")
     gemini_llm_cost_inr: Decimal = Decimal("0.0000")
+    openai_llm_cost_inr: Decimal = Decimal("0.0000")
     messaging_cost_inr: Decimal = Decimal("0.0000")
     total_cost_inr: Decimal = Decimal("0.0000")
     cost_source: str = "mock"
@@ -428,6 +429,7 @@ def evaluate_record_outcome(
     llm_cost = max(Decimal("0.0000"), (conv.cost_inr - msg_cost).quantize(Decimal("0.0001")))
     mock_cost = llm_cost if conv.cost_source == "mock" else Decimal("0.0000")
     gemini_cost = llm_cost if conv.cost_source == "gemini" else Decimal("0.0000")
+    openai_cost = llm_cost if conv.cost_source == "openai" else Decimal("0.0000")
 
     ndr_event = db.get(NdrEvent, conv.ndr_event_id)
 
@@ -518,6 +520,7 @@ def evaluate_record_outcome(
         first_contact_sla_met=first_contact_sla_met,
         mock_llm_cost_inr=mock_cost,
         gemini_llm_cost_inr=gemini_cost,
+        openai_llm_cost_inr=openai_cost,
         messaging_cost_inr=msg_cost,
         total_cost_inr=conv.cost_inr,
         cost_source=conv.cost_source,

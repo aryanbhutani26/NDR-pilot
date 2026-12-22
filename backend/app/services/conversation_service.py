@@ -112,6 +112,9 @@ class ConversationService:
         self._policy = DeterministicPolicyEngine()
 
     def _cost_source_label(self) -> str:
+        active = getattr(self._llm, "active_provider_name", None)
+        if isinstance(active, str) and active:
+            return active
         return "mock" if isinstance(self._llm, MockLLMProvider) else "gemini"
 
     def _compute_llm_cost(self, input_tokens: int, output_tokens: int) -> Decimal:

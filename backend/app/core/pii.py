@@ -17,7 +17,8 @@ _AUTH_HEADER_RE = re.compile(
     r"(?i)((?:authorization|x-api-key|x-auth-token|cookie|set-cookie)\s*[:=]\s*)[^\r\n,;]+"
 )
 _KV_SECRET_RE = re.compile(
-    r"(?i)(\b(?:password|passwd|secret|api_key|tms_api_key|gemini_api_key|ops_api_token)\s*[:=]\s*)[^\s,;\"']+"
+    r"(?i)(\b(?:password|passwd|secret|api_key|tms_api_key|gemini_api_key|"
+    r"openai_api_key|ops_api_token)\s*[:=]\s*)[^\s,;\"']+"
 )
 
 SENSITIVE_KEYS = {
@@ -34,6 +35,7 @@ SENSITIVE_KEYS = {
     "tms_api_key",
     "api_key",
     "gemini_api_key",
+    "openai_api_key",
     "ops_api_token",
     "ops_auth_secret",
     "authorization",

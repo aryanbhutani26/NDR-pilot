@@ -53,9 +53,16 @@ class Settings(BaseSettings):
         return str(value)
 
     # LLM Integration
-    llm_mode: Literal["mock", "gemini"] = "mock"
+    llm_mode: Literal["mock", "gemini", "openai"] = "mock"
     gemini_api_key: str = Field(default="", repr=False)
     gemini_model: str = "gemini-3.5-flash-lite"
+    openai_api_key: str = Field(default="", repr=False)
+    openai_model: str = "gpt-4o-mini"
+    openai_base_url: str = "https://api.openai.com/v1"
+    llm_fallback_enabled: bool = True
+    llm_fallback_chain: str = ""
+    llm_circuit_failure_threshold: int = 3
+    llm_circuit_recovery_seconds: float = 60.0
 
     # Evaluation API Gate (disabled by default outside eval environments)
     enable_eval_api: bool = False

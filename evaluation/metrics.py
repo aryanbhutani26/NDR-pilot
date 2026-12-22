@@ -225,6 +225,7 @@ def aggregate_metrics(
     # Cost accounting (verified rescue vs simulated rescue kept strictly separate)
     mock_llm_cost = sum((r.mock_llm_cost_inr for r in evaluated_ok), Decimal("0.0000"))
     gemini_llm_cost = sum((r.gemini_llm_cost_inr for r in evaluated_ok), Decimal("0.0000"))
+    openai_llm_cost = sum((r.openai_llm_cost_inr for r in evaluated_ok), Decimal("0.0000"))
     msg_cost = sum((r.messaging_cost_inr for r in evaluated_ok), Decimal("0.0000"))
     total_cost = sum((r.total_cost_inr for r in evaluated_ok), Decimal("0.0000"))
     threshold_dec = Decimal(str(cost_alert_threshold_inr))
@@ -367,6 +368,7 @@ def aggregate_metrics(
         "cost": {
             "total_mock_llm_cost_inr": round(float(mock_llm_cost), 4),
             "total_gemini_cost_inr": round(float(gemini_llm_cost), 4),
+            "total_openai_cost_inr": round(float(openai_llm_cost), 4),
             "messaging_cost_inr": round(float(msg_cost), 4),
             "total_evaluation_cost_inr": round(float(total_cost), 4),
             "cost_per_conversation_inr": cost_per_conv,
@@ -414,7 +416,19 @@ def aggregate_metrics(
                 "basis": (
                     "Measured Gemini provider usage counters."
                     if provider == "gemini"
-                    else "Gemini provider not invoked during offline --provider mock evaluation."
+                    else "Gemini provider not invoked during evaluation."
+                ),
+            },
+            "total_openai_cost_inr": {
+                "classification": (
+                    "observed_application_execution"
+                    if provider == "openai"
+                    else "unavailable_in_dataset"
+                ),
+                "basis": (
+                    "Measured OpenAI provider usage counters."
+                    if provider == "openai"
+                    else "OpenAI provider not invoked during evaluation."
                 ),
             },
             "messaging_cost_inr": {

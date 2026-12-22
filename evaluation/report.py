@@ -161,6 +161,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"(rate: `{op['synthetic_sla_within_30m_rate']}`)",
             f"- Mock LLM cost (INR): `{cost['total_mock_llm_cost_inr']}`",
             f"- Gemini LLM cost (INR): `{cost['total_gemini_cost_inr']}`",
+            f"- OpenAI LLM cost (INR): `{cost.get('total_openai_cost_inr', 0.0)}`",
             f"- Messaging cost (INR): `{cost['messaging_cost_inr']}`",
             f"- Total evaluation cost (INR): `{cost['total_evaluation_cost_inr']}` "
             f"(per conversation: `{cost['cost_per_conversation_inr']}`)",

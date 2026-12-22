@@ -23,6 +23,7 @@ from app.core.pii import sanitize_exception_message
 from app.integrations.llm.base import LLMProvider
 from app.integrations.llm.gemini_provider import GeminiLLMProvider
 from app.integrations.llm.mock_provider import MockLLMProvider
+from app.integrations.llm.openai_provider import OpenAILLMProvider
 from app.integrations.tms.mock_client import MockFaultConfig, MockTMSClient
 from app.integrations.tms.rate_limiter import InMemoryRateLimiter
 from app.models.entities import Conversation, Shipment
@@ -102,7 +103,9 @@ def _cleanup_eval_tables(engine) -> None:
         )
 
 
-def _build_eval_llm(provider_name: str, gemini_model: str | None) -> tuple[LLMProvider, str]:
+def _build_eval_llm(
+    provider_name: str, model_override: str | None
+) -> tuple[LLMProvider, str]:
     if provider_name == "mock":
         return MockLLMProvider(), "deterministic-mock-v1"
     if provider_name == "gemini":
@@ -113,8 +116,20 @@ def _build_eval_llm(provider_name: str, gemini_model: str | None) -> tuple[LLMPr
                 "GEMINI_API_KEY is required for '--provider gemini'. "
                 "Refusing to silently fall back to mock results."
             )
-        model = gemini_model or settings.gemini_model
+        model = model_override or settings.gemini_model
         return GeminiLLMProvider(api_key=api_key, model=model), model
+    if provider_name == "openai":
+        settings = get_settings()
+        api_key = settings.openai_api_key or os.environ.get("OPENAI_API_KEY", "")
+        if not api_key:
+            raise RuntimeError(
+                "OPENAI_API_KEY is required for '--provider openai'. "
+                "Refusing to silently fall back to mock results."
+            )
+        model = model_override or settings.openai_model
+        return OpenAILLMProvider(
+            api_key=api_key, model=model, base_url=settings.openai_base_url
+        ), model
     raise ValueError(f"Unsupported provider: {provider_name}")
 
 
@@ -343,7 +358,7 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--provider",
-        choices=["mock", "gemini"],
+        choices=["mock", "gemini", "openai"],
         default="mock",
         help="LLM provider to evaluate (default: mock, offline and deterministic).",
     )
