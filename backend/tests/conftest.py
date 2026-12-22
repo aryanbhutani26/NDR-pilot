@@ -1,3 +1,4 @@
+import os
 from collections.abc import Generator
 from datetime import datetime
 from pathlib import Path
@@ -6,11 +7,18 @@ import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
 
+# Force deterministic offline providers in pytest regardless of local .env settings
+os.environ["TMS_MODE"] = "mock"
+os.environ["LLM_MODE"] = "mock"
+os.environ["ENABLE_EVAL_API"] = "false"
+
 from app.core.clock import IST, FrozenClock
 from app.core.config import get_settings
 from app.core.database import Base
 from app.integrations.tms.base import AddressDTO, CustomerDTO, ItemDTO, NDREventDTO
 from app.models import entities  # noqa: F401
+
+get_settings.cache_clear()
 
 
 @pytest.fixture(scope="session")

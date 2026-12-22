@@ -55,7 +55,7 @@ class Settings(BaseSettings):
     # LLM Integration
     llm_mode: Literal["mock", "gemini"] = "mock"
     gemini_api_key: str = Field(default="", repr=False)
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
 
     # Evaluation API Gate (disabled by default outside eval environments)
     enable_eval_api: bool = False

@@ -134,3 +134,43 @@ def test_tamil_refusal_native_and_romanized_vs_non_refusal_phrases():
         preferred_language="ta",
     )
     assert romanized_non_refusal.intent != "rto"
+
+
+def test_gemini_provider_retries_503_and_normalizes_empty_optional_fields():
+    from types import SimpleNamespace
+
+    from app.integrations.llm.gemini_provider import GeminiLLMProvider
+
+    sleeps: list[float] = []
+    calls = {"n": 0}
+
+    class _FakeModels:
+        def generate_content(self, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("503 UNAVAILABLE api_key=secret-gemini-xyz")
+            return SimpleNamespace(
+                text=(
+                    '{"language":"ta","intent":"rto","day_offset":null,'
+                    '"requested_date":"","slot":"","line1":"","landmark":"",'
+                    '"pincode":"null","reason_summary":"refused"}'
+                ),
+                usage_metadata=SimpleNamespace(prompt_token_count=40, candidates_token_count=20),
+            )
+
+    provider = GeminiLLMProvider(
+        api_key="secret-gemini-xyz",
+        base_backoff_seconds=0.1,
+        sleep_fn=sleeps.append,
+    )
+    provider._client = SimpleNamespace(models=_FakeModels())
+
+    out = provider.extract_turn("இனி வேண்டாம்", "CUSTOMER_REFUSED", "CONTACTED", "ta")
+    assert calls["n"] == 2
+    assert len(sleeps) == 1
+    assert out.intent == "rto"
+    assert out.requested_date is None
+    assert out.slot is None
+    assert out.pincode is None
+    assert out.usage.input_tokens == 40
+    assert out.usage.output_tokens == 20

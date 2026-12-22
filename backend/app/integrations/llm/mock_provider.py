@@ -159,6 +159,8 @@ def _extract_address_parts(msg: str) -> tuple[str | None, str | None, str | None
 class MockLLMProvider(LLMProvider):
     """Deterministic offline LLM provider for multilingual parsing without a Gemini key."""
 
+    provider_name = "mock"
+
     def extract_turn(
         self,
         sanitized_message: str,

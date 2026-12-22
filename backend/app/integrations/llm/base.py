@@ -4,7 +4,14 @@ from app.integrations.llm.schemas import ExtractedTurn, ReplyGenerationRequest
 
 
 class LLMProvider(ABC):
-    """Provider abstraction so Gemini and offline mock LLMs are cleanly swappable."""
+    """Provider abstraction so Gemini, OpenAI, fallback chains, and mock LLMs are swappable."""
+
+    provider_name: str = "llm"
+
+    @property
+    def active_provider_name(self) -> str:
+        """Return the concrete provider identifier responsible for the last operation."""
+        return self.provider_name
 
     @abstractmethod
     def extract_turn(
