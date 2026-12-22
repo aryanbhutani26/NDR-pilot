@@ -11,7 +11,12 @@ logger = get_logger(__name__)
 
 def _build_single_provider(name: str, settings: Settings) -> LLMProvider:
     if name == "gemini":
-        return GeminiLLMProvider(api_key=settings.gemini_api_key, model=settings.gemini_model)
+        return GeminiLLMProvider(
+            api_key=settings.gemini_api_key,
+            model=settings.gemini_model,
+            rate_limit_wait_seconds=settings.gemini_rate_limit_wait_seconds,
+            rate_limit_max_retries=settings.gemini_rate_limit_max_retries,
+        )
     if name == "openai":
         return OpenAILLMProvider(
             api_key=settings.openai_api_key,

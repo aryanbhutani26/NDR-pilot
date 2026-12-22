@@ -97,6 +97,7 @@ def _cleanup_eval_tables(engine) -> None:
         conn.execute(
             text(
                 "TRUNCATE TABLE audit_logs, shipment_timeline, tms_operations, "
+                "outreach_jobs, customer_opt_outs, polling_checkpoints, "
                 "messages, conversations, ndr_events, shipments, brand_configs "
                 "RESTART IDENTITY CASCADE"
             )

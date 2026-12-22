@@ -28,6 +28,7 @@ from app.models.enums import (
     ConversationState,
     MessageSender,
     NdrReasonCode,
+    OutreachJobStatus,
     ShipmentStatus,
     TimelineActor,
     TmsOperationStatus,
@@ -204,6 +205,12 @@ class Conversation(Base):
             "reminder_count >= 0 AND reminder_count <= 1",
             name="ck_conversations_max_one_reminder",
         ),
+        Index(
+            "uq_conversations_non_eval_ndr_event",
+            "ndr_event_id",
+            unique=True,
+            postgresql_where=text("is_eval = false"),
+        ),
     )
 
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -237,6 +244,15 @@ class Message(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     language: Mapped[str | None] = mapped_column(String(16), nullable=True)
     redacted_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    provider_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    provider_message_id: Mapped[str | None] = mapped_column(
+        String(128), nullable=True, index=True
+    )
+    delivery_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="DB_ONLY", server_default="DB_ONLY"
+    )
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
     )
@@ -371,6 +387,87 @@ class PollingCheckpoint(Base):
         DateTime(timezone=True), nullable=True
     )
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class CustomerOptOut(Base):
+    """Customer-global opt-out registry keyed by non-PII SHA-256 phone hash."""
+
+    __tablename__ = "customer_opt_outs"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    customer_phone_hash: Mapped[str] = mapped_column(
+        String(64), unique=True, nullable=False, index=True
+    )
+    source_awb: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    reason: Mapped[str] = mapped_column(String(128), nullable=False, default="CUSTOMER_STOP")
+    tms_operation_ref: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    opted_out_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class OutreachJob(Base):
+    """Durable outbox and dispatcher state for initial NDR customer outreach."""
+
+    __tablename__ = "outreach_jobs"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    idempotency_key: Mapped[str] = mapped_column(
+        String(128), unique=True, nullable=False, index=True
+    )
+    shipment_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("shipments.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    ndr_event_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("ndr_events.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+        index=True,
+    )
+    conversation_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("conversations.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    awb: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    brand: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    status: Mapped[OutreachJobStatus] = mapped_column(
+        _sa_enum(OutreachJobStatus),
+        nullable=False,
+        default=OutreachJobStatus.PENDING,
+        index=True,
+    )
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    locked_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lock_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    provider_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    provider_message_id: Mapped[str | None] = mapped_column(
+        String(128), nullable=True, index=True
+    )
+    delivery_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="PENDING", server_default="PENDING"
+    )
+    skip_reason: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )

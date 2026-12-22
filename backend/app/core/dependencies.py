@@ -12,9 +12,11 @@ from redis import Redis
 from app.core.clock import Clock, SystemClock
 from app.core.config import Settings, get_settings
 from app.integrations.llm import LLMProvider, build_llm_provider
+from app.integrations.messaging import WhatsAppProvider, build_whatsapp_provider
 from app.integrations.tms import TMSAdapter, build_tms_adapter
 from app.integrations.tms.rate_limiter import InMemoryRateLimiter, RateLimiter, RedisRateLimiter
 from app.services.conversation_service import ConversationService
+from app.services.outreach_service import OutreachDispatcherService
 from app.services.tms_service import ReliableTMSService
 
 
@@ -59,7 +61,9 @@ class RuntimeContainer:
     rate_limiter: RateLimiter
     tms_service: ReliableTMSService
     llm_provider: LLMProvider
+    messaging_provider: WhatsAppProvider
     conversation_service: ConversationService
+    outreach_dispatcher: OutreachDispatcherService
     eval_key_vault: EvalKeyVault
 
 
@@ -67,6 +71,7 @@ def build_runtime_container(
     settings: Settings | None = None,
     clock: Clock | None = None,
     tms_adapter: TMSAdapter | None = None,
+    messaging_provider: WhatsAppProvider | None = None,
 ) -> RuntimeContainer:
     cfg = settings or get_settings()
     active_clock = clock or SystemClock(cfg.default_timezone)
@@ -92,9 +97,17 @@ def build_runtime_container(
         clock=active_clock,
     )
     llm = build_llm_provider(cfg)
+    msg_provider = messaging_provider or build_whatsapp_provider(cfg, clock=active_clock)
     conv_service = ConversationService(
         tms_service=tms_service,
         llm_provider=llm,
+        clock=active_clock,
+        settings=cfg,
+        messaging_provider=msg_provider,
+    )
+    outreach_dispatcher = OutreachDispatcherService(
+        conversation_service=conv_service,
+        messaging_provider=msg_provider,
         clock=active_clock,
         settings=cfg,
     )
@@ -105,7 +118,9 @@ def build_runtime_container(
         rate_limiter=limiter,
         tms_service=tms_service,
         llm_provider=llm,
+        messaging_provider=msg_provider,
         conversation_service=conv_service,
+        outreach_dispatcher=outreach_dispatcher,
         eval_key_vault=EvalKeyVault(secret=cfg.ops_auth_secret),
     )
 

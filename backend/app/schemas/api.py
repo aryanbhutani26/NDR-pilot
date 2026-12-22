@@ -153,6 +153,13 @@ class OpsMetricsResponse(BaseModel):
     rto_count: int
     opted_out_count: int
     human_review_count: int
+    ndrs_ingested_count: int = 0
+    eligible_for_outreach_count: int = 0
+    outreach_queued_count: int = 0
+    outreach_attempted_count: int = 0
+    whatsapp_accepted_count: int = 0
+    whatsapp_delivered_count: int = 0
+    db_only_outreach_count: int = 0
     contact_rate: float
     response_rate: float
     resolution_rate: float
@@ -169,6 +176,49 @@ class OpsMetricsResponse(BaseModel):
     reason_breakdown: dict[str, int]
     ambiguous_operations_count: int
     failed_operations_count: int
+
+
+class OpsOutreachRunRequest(BaseModel):
+    dry_run: bool = True
+    batch_size: int = Field(default=20, ge=1, le=100)
+    brand: str | None = Field(default=None, max_length=128)
+    eligible_only: bool = True
+
+
+class OpsOutreachRunResponse(BaseModel):
+    dry_run: bool
+    candidates_found: int
+    eligible_candidates: int
+    ineligible_candidates: int
+    skipped_by_reason: dict[str, int]
+    jobs_created: int
+    already_contacted: int
+    already_queued: int
+    stale_superseded_events: int
+    potential_duplicate_customer_contacts: int
+    dispatched_count: int
+    db_only_count: int
+    provider_accepted_count: int
+    delivered_count: int
+    ambiguous_count: int
+    provider_failures: int
+
+
+class OutreachJobDTO(BaseModel):
+    id: uuid.UUID
+    idempotency_key: str
+    awb: str
+    brand: str
+    status: str
+    delivery_status: str
+    attempt_count: int
+    provider_name: str | None
+    provider_message_id: str | None
+    skip_reason: str | None
+    last_error: str | None
+    accepted_at: datetime | None
+    delivered_at: datetime | None
+    created_at: datetime
 
 
 class WorkerStatusResponse(BaseModel):

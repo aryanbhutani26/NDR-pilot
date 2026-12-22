@@ -10,6 +10,7 @@ from app.core.clock import Clock, SystemClock
 from app.core.logging import get_logger
 from app.core.pii import sanitize_exception_message
 from app.models.entities import PollingCheckpoint
+from app.services.outreach_service import OutreachDispatcherService
 from app.services.tms_service import ReliableTMSService
 
 logger = get_logger(__name__)
@@ -35,12 +36,14 @@ class NdrPollingWorker:
         job_name: str = "ndr_poller",
         lease_seconds: int = 120,
         page_size: int = 50,
+        outreach_dispatcher: OutreachDispatcherService | None = None,
     ) -> None:
         self._tms = tms_service
         self._clock = clock or SystemClock()
         self._job_name = job_name
         self._lease_seconds = lease_seconds
         self._page_size = page_size
+        self._outreach_dispatcher = outreach_dispatcher
         self._worker_id = f"worker-{uuid.uuid4().hex[:8]}"
 
     def _ensure_checkpoint(self, db: Session) -> PollingCheckpoint:
@@ -168,6 +171,8 @@ class NdrPollingWorker:
             cp.locked_by = None
             cp.lock_expires_at = None
             db.commit()
+            if self._outreach_dispatcher is not None:
+                self._outreach_dispatcher.scan_and_enqueue(db, dry_run=False)
         except Exception as exc:
             db.rollback()
             cp = db.scalar(

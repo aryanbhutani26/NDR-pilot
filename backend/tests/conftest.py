@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 # Force deterministic offline providers in pytest regardless of local .env settings
 os.environ["TMS_MODE"] = "mock"
 os.environ["LLM_MODE"] = "mock"
+os.environ["MESSAGING_MODE"] = "db_only"
 os.environ["ENABLE_EVAL_API"] = "false"
 
 from app.core.clock import IST, FrozenClock
@@ -46,6 +47,7 @@ def db_session(test_engine) -> Generator[Session, None, None]:
             conn.execute(
                 text(
                     "TRUNCATE TABLE audit_logs, shipment_timeline, tms_operations, "
+                    "outreach_jobs, customer_opt_outs, polling_checkpoints, "
                     "messages, conversations, ndr_events, shipments, brand_configs "
                     "RESTART IDENTITY CASCADE"
                 )

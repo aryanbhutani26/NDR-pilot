@@ -57,6 +57,9 @@ class Settings(BaseSettings):
     llm_mode: Literal["mock", "gemini", "openai"] = "mock"
     gemini_api_key: str = Field(default="", repr=False)
     gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_batch_size: int = 20
+    gemini_rate_limit_wait_seconds: float = 62.0
+    gemini_rate_limit_max_retries: int = 3
     openai_api_key: str = Field(default="", repr=False)
     openai_model: str = "gpt-4o-mini"
     openai_base_url: str = "https://api.openai.com/v1"
@@ -64,6 +67,15 @@ class Settings(BaseSettings):
     llm_fallback_chain: str = ""
     llm_circuit_failure_threshold: int = 3
     llm_circuit_recovery_seconds: float = 60.0
+
+    # Outbound WhatsApp Messaging & Durable Outreach Worker
+    messaging_mode: Literal["db_only", "mock"] = "db_only"
+    outreach_batch_size: int = 20
+    outreach_max_attempts: int = 3
+    outreach_base_backoff_seconds: float = 1.0
+    outreach_lease_seconds: int = 120
+    outreach_rate_limit_per_min: int = 30
+    auto_enqueue_outreach_on_poll: bool = True
 
     # Evaluation API Gate (disabled by default outside eval environments)
     enable_eval_api: bool = False

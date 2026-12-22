@@ -22,12 +22,19 @@ from app.models.entities import (
     Conversation,
     Message,
     NdrEvent,
+    OutreachJob,
     PollingCheckpoint,
     Shipment,
     ShipmentTimelineEvent,
     TmsOperation,
 )
-from app.models.enums import ConversationState, ShipmentStatus, TmsOperationStatus
+from app.models.enums import (
+    ConversationState,
+    MessageSender,
+    OutreachJobStatus,
+    ShipmentStatus,
+    TmsOperationStatus,
+)
 from app.schemas.api import (
     ConversationDetailResponse,
     ConversationSummaryDTO,
@@ -36,8 +43,11 @@ from app.schemas.api import (
     OperatorActionRequest,
     OperatorReplyRequest,
     OpsMetricsResponse,
+    OpsOutreachRunRequest,
+    OpsOutreachRunResponse,
     OpsSessionLoginRequest,
     OpsSessionResponse,
+    OutreachJobDTO,
     PaginatedConversationsResponse,
     PaginatedShipmentsResponse,
     ShipmentDetailResponse,
@@ -46,6 +56,7 @@ from app.schemas.api import (
     TmsOperationDTO,
     WorkerStatusResponse,
 )
+from app.workers.outreach_worker import OutreachWorker
 
 _bearer = HTTPBearer(auto_error=False)
 OPS_SESSION_COOKIE = "ndr_ops_session"
@@ -345,6 +356,72 @@ def get_ops_metrics(
     )
 
     attempted_reattempts = reattempt_scheduled_count + rescued_delivered_count
+
+    dry_scan = container.outreach_dispatcher.scan_and_enqueue(db, dry_run=True)
+    outreach_queued = (
+        db.scalar(
+            select(func.count(OutreachJob.id)).where(
+                OutreachJob.status.in_(
+                    [
+                        OutreachJobStatus.PENDING,
+                        OutreachJobStatus.IN_FLIGHT,
+                        OutreachJobStatus.AMBIGUOUS,
+                    ]
+                )
+            )
+        )
+        or 0
+    )
+    outreach_attempted = (
+        db.scalar(
+            select(func.count(OutreachJob.id)).where(OutreachJob.attempt_count >= 1)
+        )
+        or 0
+    )
+    whatsapp_accepted = (
+        db.scalar(
+            select(func.count(OutreachJob.id)).where(
+                OutreachJob.status.in_(
+                    [OutreachJobStatus.PROVIDER_ACCEPTED, OutreachJobStatus.DELIVERED]
+                )
+            )
+        )
+        or 0
+    )
+    whatsapp_delivered = (
+        db.scalar(
+            select(func.count(OutreachJob.id)).where(
+                OutreachJob.status == OutreachJobStatus.DELIVERED
+            )
+        )
+        or 0
+    )
+    outreach_db_only = (
+        db.scalar(
+            select(func.count(OutreachJob.id)).where(
+                OutreachJob.status == OutreachJobStatus.DISPATCHED_DB_ONLY
+            )
+        )
+        or 0
+    )
+    legacy_db_only = (
+        db.scalar(
+            select(func.count(func.distinct(Message.conversation_id)))
+            .join(Conversation, Conversation.id == Message.conversation_id)
+            .where(
+                Conversation.is_eval.is_(False),
+                Message.sender == MessageSender.AGENT,
+                Message.delivery_status == "DB_ONLY",
+                ~Conversation.id.in_(
+                    select(OutreachJob.conversation_id).where(
+                        OutreachJob.conversation_id.is_not(None)
+                    )
+                ),
+            )
+        )
+        or 0
+    )
+
     return OpsMetricsResponse(
         total_ndr_events=total_ndr,
         total_shipments=total_ships,
@@ -356,6 +433,13 @@ def get_ops_metrics(
         rto_count=rto_count,
         opted_out_count=opted_out_count,
         human_review_count=human_review_count,
+        ndrs_ingested_count=total_ndr,
+        eligible_for_outreach_count=dry_scan.eligible_candidates,
+        outreach_queued_count=outreach_queued,
+        outreach_attempted_count=outreach_attempted,
+        whatsapp_accepted_count=whatsapp_accepted,
+        whatsapp_delivered_count=whatsapp_delivered,
+        db_only_outreach_count=outreach_db_only + legacy_db_only,
         contact_rate=round(contacted_ndr / total_ndr, 4) if total_ndr else 0.0,
         response_rate=round(responded_count / len(convs), 4) if convs else 0.0,
         resolution_rate=round(resolved_count / len(convs), 4) if convs else 0.0,
@@ -719,3 +803,81 @@ def get_workers_status(
         failed_operations_count=failed_cnt,
         eligible_reminders_count=eligible_reminders,
     )
+
+
+@router.post("/outreach/run", response_model=OpsOutreachRunResponse)
+def run_controlled_outreach(
+    payload: OpsOutreachRunRequest,
+    db: Session = Depends(get_db),
+    container: RuntimeContainer = Depends(get_runtime_container),
+) -> OpsOutreachRunResponse:
+    """Guarded operations endpoint to scan/dry-run or dispatch eligible uncontacted NDRs."""
+    if not payload.eligible_only:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only eligible uncontacted records may be included in outreach runs",
+        )
+
+    worker = OutreachWorker(dispatcher=container.outreach_dispatcher, clock=container.clock)
+    out = worker.run_once(
+        db,
+        batch_size=payload.batch_size,
+        brand=payload.brand,
+        dry_run=payload.dry_run,
+        api_key=container.settings.tms_api_key,
+    )
+    return OpsOutreachRunResponse(
+        dry_run=payload.dry_run,
+        candidates_found=out.scan.candidates_found,
+        eligible_candidates=out.scan.eligible_candidates,
+        ineligible_candidates=out.scan.ineligible_candidates,
+        skipped_by_reason=out.scan.skipped_by_reason,
+        jobs_created=out.scan.jobs_created,
+        already_contacted=out.scan.already_contacted,
+        already_queued=out.scan.already_queued,
+        stale_superseded_events=out.scan.stale_superseded_events,
+        potential_duplicate_customer_contacts=out.scan.potential_duplicate_customer_contacts,
+        dispatched_count=out.dispatch.dispatched_count,
+        db_only_count=out.dispatch.db_only_count,
+        provider_accepted_count=out.dispatch.provider_accepted_count,
+        delivered_count=out.dispatch.delivered_count,
+        ambiguous_count=out.dispatch.ambiguous_count,
+        provider_failures=out.dispatch.provider_failures,
+    )
+
+
+@router.get("/outreach/jobs", response_model=list[OutreachJobDTO])
+def list_outreach_jobs(
+    status_filter: str | None = Query(default=None, alias="status"),
+    brand: str | None = None,
+    awb: str | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+) -> list[OutreachJobDTO]:
+    stmt = select(OutreachJob)
+    if status_filter:
+        stmt = stmt.where(OutreachJob.status == status_filter)
+    if brand:
+        stmt = stmt.where(OutreachJob.brand == brand)
+    if awb:
+        stmt = stmt.where(OutreachJob.awb == awb)
+    rows = db.scalars(stmt.order_by(OutreachJob.created_at.desc()).limit(limit)).all()
+    return [
+        OutreachJobDTO(
+            id=j.id,
+            idempotency_key=j.idempotency_key,
+            awb=j.awb,
+            brand=j.brand,
+            status=j.status.value,
+            delivery_status=j.delivery_status,
+            attempt_count=j.attempt_count,
+            provider_name=j.provider_name,
+            provider_message_id=j.provider_message_id,
+            skip_reason=j.skip_reason,
+            last_error=j.last_error,
+            accepted_at=j.accepted_at,
+            delivered_at=j.delivered_at,
+            created_at=j.created_at,
+        )
+        for j in rows
+    ]

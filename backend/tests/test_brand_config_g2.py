@@ -245,12 +245,44 @@ def test_custom_templates_global_safety_immutability_and_policy_snapshot_isolati
     assert t2.state == ConversationState.RESOLVED
     assert t2.tms_verified is True
 
-    # New conversation c2 starts under v2 -> reattempt disabled, STOP still works!
-    c2 = conv_svc.start_conversation(db_session, "DLVTEST1001", "k")
+    # New NDR event c2 starts under v2 -> reattempt disabled, STOP still works!
+    from datetime import datetime
+
+    from app.core.clock import IST
+    from app.integrations.tms.base import AddressDTO, CustomerDTO, ItemDTO, NDREventDTO
+
+    extra_ev = NDREventDTO(
+        ndr_id="NDRTEST001B",
+        awb="DLVTEST1001B",
+        brand="Bewakoof",
+        reason_code="CUSTOMER_NOT_REACHABLE",
+        courier_remark="Second order missed delivery",
+        attempt_no=1,
+        attempted_at=datetime(2026, 12, 21, 9, 5, 0, tzinfo=IST),
+        payment_mode="COD",
+        cod_amount=499,
+        customer=CustomerDTO(name="Second User", phone="9876501111", preferred_language="en"),
+        address=AddressDTO(line1="12 MG Road", city="Bengaluru", pincode="560038"),
+        items=[ItemDTO(sku="SKU1", name="T-shirt", qty=1)],
+    )
+    mock_tms._events.append(extra_ev)  # type: ignore[attr-defined]
+    mock_tms._shipments["DLVTEST1001B"] = mock_tms._shipments["DLVTEST1001"].model_copy(
+        update={
+            "awb": "DLVTEST1001B",
+            "status": "NDR_OPEN",
+            "opted_out": False,
+            "reattempt_date": None,
+            "reattempt_slot": None,
+        }
+    )
+    conv_svc._tms._persist_ndr_event(db_session, extra_ev)
+    db_session.commit()
+
+    c2 = conv_svc.start_conversation(db_session, "DLVTEST1001B", "k")
     conv2 = db_session.get(Conversation, c2.conversation_id)
     assert conv2.brand_policy_snapshot["policy_version"] == 2
 
     # STOP must still work even when omitted from enabled_actions!
     stop_res = conv_svc.handle_customer_message(db_session, c2.conversation_id, "STOP", "k")
     assert stop_res.state == ConversationState.OPTED_OUT
-    assert mock_tms.get_shipment("k", "DLVTEST1001").opted_out is True
+    assert mock_tms.get_shipment("k", "DLVTEST1001B").opted_out is True

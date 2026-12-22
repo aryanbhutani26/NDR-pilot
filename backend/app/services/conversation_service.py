@@ -5,6 +5,7 @@ from decimal import Decimal
 
 from pydantic import ValidationError
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.agent.safety import (
@@ -21,10 +22,16 @@ from app.core.logging import get_logger
 from app.core.pii import redact_text, sanitize_exception_message
 from app.integrations.llm.base import LLMProvider
 from app.integrations.llm.mock_provider import MockLLMProvider
+from app.integrations.messaging import (
+    DatabaseOnlyWhatsAppProvider,
+    WhatsAppProvider,
+    WhatsAppSendResult,
+)
 from app.integrations.tms.base import TMSError, TMSValidationError
 from app.models.entities import (
     AuditLog,
     Conversation,
+    CustomerOptOut,
     Message,
     NdrEvent,
     Shipment,
@@ -103,13 +110,59 @@ class ConversationService:
         clock: Clock | None = None,
         settings: Settings | None = None,
         brand_service: BrandConfigService | None = None,
+        messaging_provider: WhatsAppProvider | None = None,
     ) -> None:
         self._tms = tms_service
         self._llm = llm_provider
         self._clock = clock or SystemClock()
         self._settings = settings or get_settings()
         self._brands = brand_service or BrandConfigService()
+        self._messaging = messaging_provider or DatabaseOnlyWhatsAppProvider()
         self._policy = DeterministicPolicyEngine()
+
+    def is_customer_opted_out(self, db: Session, customer_phone_hash: str) -> bool:
+        return (
+            db.scalar(
+                select(CustomerOptOut.id).where(
+                    CustomerOptOut.customer_phone_hash == customer_phone_hash
+                )
+            )
+            is not None
+        )
+
+    def _record_customer_opt_out(
+        self,
+        db: Session,
+        shipment: Shipment,
+        *,
+        reason: str = "CUSTOMER_STOP",
+        operation_ref: str | None = None,
+        mark_shipment: bool = False,
+    ) -> None:
+        existing = db.scalar(
+            select(CustomerOptOut).where(
+                CustomerOptOut.customer_phone_hash == shipment.customer_phone_hash
+            )
+        )
+        if existing is None:
+            try:
+                with db.begin_nested():
+                    db.add(
+                        CustomerOptOut(
+                            customer_phone_hash=shipment.customer_phone_hash,
+                            source_awb=shipment.awb,
+                            reason=reason,
+                            tms_operation_ref=operation_ref,
+                            opted_out_at=self._clock.now(),
+                        )
+                    )
+                    db.flush()
+            except IntegrityError:
+                pass
+        elif operation_ref and not existing.tms_operation_ref:
+            existing.tms_operation_ref = operation_ref
+        if mark_shipment:
+            shipment.opted_out = True
 
     def _cost_source_label(self) -> str:
         active = getattr(self._llm, "active_provider_name", None)
@@ -148,62 +201,41 @@ class ConversationService:
                 brand_name, "invalid_snapshot_restrictive_fallback"
             )
 
-    def start_conversation(
+    def _existing_turn_output(self, db: Session, conv: Conversation) -> AgentTurnOutput:
+        first_msg = db.scalar(
+            select(Message)
+            .where(Message.conversation_id == conv.id, Message.sender == MessageSender.AGENT)
+            .order_by(Message.created_at.asc())
+        )
+        shipment = db.get(Shipment, conv.shipment_id)
+        messages = [first_msg.content] if first_msg is not None else []
+        return AgentTurnOutput(
+            conversation_id=conv.id,
+            awb=conv.awb,
+            state=conv.state,
+            language=conv.detected_language or "en",
+            messages=messages,
+            human_takeover=conv.human_takeover,
+            opted_out=shipment.opted_out if shipment is not None else False,
+            already_existed=True,
+            delivery_status=first_msg.delivery_status if first_msg else "DB_ONLY",
+            provider_message_id=first_msg.provider_message_id if first_msg else None,
+            cost_inr=conv.cost_inr,
+        )
+
+    def prepare_opener(
         self,
         db: Session,
-        awb: str,
-        api_key: str,
-        is_eval: bool = False,
+        shipment: Shipment,
+        ndr_event: NdrEvent,
         language_override: str | None = None,
-    ) -> AgentTurnOutput:
-        shipment = db.scalar(select(Shipment).where(Shipment.awb == awb))
-        if shipment is None:
-            remote = self._tms.get_shipment_from_tms(api_key, awb)
-            raise ValueError(
-                f"Shipment {remote.awb} exists in TMS but NDR event has not been ingested yet"
-            )
-
-        if shipment.opted_out:
-            raise ValueError(f"Cannot start outreach for opted-out shipment {awb}")
-
-        ndr_event = db.scalar(
-            select(NdrEvent)
-            .where(NdrEvent.shipment_id == shipment.id)
-            .order_by(NdrEvent.attempted_at.desc())
-        )
-        if ndr_event is None:
-            raise ValueError(f"No NDR event found for shipment {awb}")
-
+    ) -> tuple[ResolvedBrandPolicy, str, str]:
+        """Resolve brand policy, select language, and render sanitized initial opener."""
         policy = self._brands.resolve_for_brand(db, shipment.brand)
         if language_override and policy.is_language_supported(language_override):
             lang = language_override
         else:
             lang = self._select_initial_language(shipment, policy)
-
-        now = self._clock.now()
-        if ndr_event.first_contacted_at is None:
-            ndr_event.first_contacted_at = now
-            sla_deadline = ndr_event.attempted_at + timedelta(
-                minutes=self._settings.sla_contact_minutes
-            )
-            ndr_event.sla_breached = now > sla_deadline
-
-        conv = Conversation(
-            shipment_id=shipment.id,
-            ndr_event_id=ndr_event.id,
-            awb=shipment.awb,
-            state=ConversationState.CONTACTED,
-            detected_language=lang,
-            collected_entities={},
-            brand_policy_snapshot=policy.model_dump(mode="json"),
-            is_eval=is_eval,
-            last_outbound_at=now,
-            cost_inr=self._compute_msg_cost(1),
-            cost_source=self._cost_source_label(),
-        )
-        db.add(conv)
-        db.flush()
-
         default_opener = render_opener(
             language=lang,
             reason_code=ndr_event.reason_code.value,
@@ -219,7 +251,109 @@ class ConversationService:
             cod_amount=shipment.cod_amount,
             brand_templates=policy.templates,
         )
-        opener = sanitize_outbound_reply(opener, default_opener)
+        return policy, lang, sanitize_outbound_reply(opener, default_opener)
+
+    def start_conversation(
+        self,
+        db: Session,
+        awb: str,
+        api_key: str,
+        is_eval: bool = False,
+        language_override: str | None = None,
+        ndr_event_id: uuid.UUID | None = None,
+        send_result: WhatsAppSendResult | None = None,
+        opener_override: str | None = None,
+    ) -> AgentTurnOutput:
+        shipment = db.scalar(select(Shipment).where(Shipment.awb == awb).with_for_update())
+        if shipment is None:
+            remote = self._tms.get_shipment_from_tms(api_key, awb)
+            raise ValueError(
+                f"Shipment {remote.awb} exists in TMS but NDR event has not been ingested yet"
+            )
+
+        if shipment.opted_out or self.is_customer_opted_out(db, shipment.customer_phone_hash):
+            raise ValueError(f"Cannot start outreach for opted-out shipment {awb}")
+
+        if ndr_event_id is not None:
+            ndr_event = db.scalar(
+                select(NdrEvent)
+                .where(NdrEvent.id == ndr_event_id, NdrEvent.shipment_id == shipment.id)
+                .with_for_update()
+            )
+        else:
+            ndr_event = db.scalar(
+                select(NdrEvent)
+                .where(NdrEvent.shipment_id == shipment.id)
+                .order_by(NdrEvent.attempted_at.desc())
+                .with_for_update()
+            )
+        if ndr_event is None:
+            raise ValueError(f"No NDR event found for shipment {awb}")
+
+        if not is_eval:
+            existing = db.scalar(
+                select(Conversation)
+                .where(
+                    Conversation.ndr_event_id == ndr_event.id,
+                    Conversation.is_eval.is_(False),
+                )
+                .with_for_update()
+            )
+            if existing is not None:
+                db.commit()
+                return self._existing_turn_output(db, existing)
+
+        policy, lang, opener = self.prepare_opener(
+            db, shipment, ndr_event, language_override=language_override
+        )
+        if opener_override:
+            opener = sanitize_outbound_reply(opener_override, opener)
+
+        now = self._clock.now()
+        conv = Conversation(
+            shipment_id=shipment.id,
+            ndr_event_id=ndr_event.id,
+            awb=shipment.awb,
+            state=ConversationState.CONTACTED,
+            detected_language=lang,
+            collected_entities={},
+            brand_policy_snapshot=policy.model_dump(mode="json"),
+            is_eval=is_eval,
+            last_outbound_at=now,
+            cost_inr=self._compute_msg_cost(1),
+            cost_source=self._cost_source_label(),
+        )
+        try:
+            with db.begin_nested():
+                db.add(conv)
+                db.flush()
+        except IntegrityError:
+            existing_raced = db.scalar(
+                select(Conversation).where(
+                    Conversation.ndr_event_id == ndr_event.id,
+                    Conversation.is_eval.is_(False),
+                )
+            )
+            if existing_raced is not None and not is_eval:
+                db.commit()
+                return self._existing_turn_output(db, existing_raced)
+            raise
+
+        if ndr_event.first_contacted_at is None:
+            ndr_event.first_contacted_at = now
+            sla_deadline = ndr_event.attempted_at + timedelta(
+                minutes=self._settings.sla_contact_minutes
+            )
+            ndr_event.sla_breached = now > sla_deadline
+
+        delivery_status = send_result.delivery_status if send_result else "DB_ONLY"
+        provider_name = (
+            send_result.provider_name if send_result else self._messaging.provider_name
+        )
+        provider_msg_id = send_result.provider_message_id if send_result else None
+        accepted_at = send_result.accepted_at if send_result else None
+        delivered_at = send_result.delivered_at if send_result else None
+
         db.add(
             Message(
                 conversation_id=conv.id,
@@ -227,6 +361,11 @@ class ConversationService:
                 content=opener,
                 language=lang,
                 redacted_summary=f"Outbound NDR opener ({ndr_event.reason_code.value})",
+                provider_name=provider_name,
+                provider_message_id=provider_msg_id,
+                delivery_status=delivery_status,
+                accepted_at=accepted_at,
+                delivered_at=delivered_at,
             )
         )
         if shipment.current_status == ShipmentStatus.NDR_OPEN:
@@ -258,8 +397,17 @@ class ConversationService:
                 conversation_id=conv.id,
                 event_type="OUTBOUND_SENT",
                 actor=TimelineActor.AGENT,
-                summary=f"Initial outreach sent in {lang} (SLA breached: {ndr_event.sla_breached})",
-                metadata_json={"language": lang, "sla_breached": ndr_event.sla_breached},
+                operation_ref=provider_msg_id,
+                summary=(
+                    f"Initial outreach recorded in {lang} "
+                    f"(delivery={delivery_status}, SLA breached: {ndr_event.sla_breached})"
+                ),
+                metadata_json={
+                    "language": lang,
+                    "sla_breached": ndr_event.sla_breached,
+                    "delivery_status": delivery_status,
+                    "provider_name": provider_name,
+                },
             )
         )
         db.commit()
@@ -270,6 +418,8 @@ class ConversationService:
             state=conv.state,
             language=lang,
             messages=[opener],
+            delivery_status=delivery_status,
+            provider_message_id=provider_msg_id,
             cost_inr=conv.cost_inr,
         )
 
@@ -709,6 +859,8 @@ class ConversationService:
         api_key: str,
         policy: ResolvedBrandPolicy,
     ) -> AgentTurnOutput:
+        # Record customer-global opt-out immediately so sibling shipments/workers suppress
+        self._record_customer_opt_out(db, shipment, reason="CUSTOMER_STOP")
         idem_key = f"OPT_OUT:{shipment.awb}:{ndr_event.ndr_id}"
         try:
             op_res = self._tms.opt_out(
@@ -727,6 +879,10 @@ class ConversationService:
         op_ref = op_res.result.operation_ref if op_res.result else None
         conv.detected_language = lang
         conv.active_intent = "opt_out"
+        if op_ref:
+            self._record_customer_opt_out(
+                db, shipment, reason="CUSTOMER_STOP", operation_ref=op_ref, mark_shipment=True
+            )
         if not op_res.verified:
             conv.state = ConversationState.HUMAN_REVIEW
             reply = render_message(
@@ -1021,12 +1177,18 @@ class ConversationService:
         shipment = db.get(Shipment, conv.shipment_id)
         assert shipment is not None
 
-        if conv.human_takeover or shipment.opted_out or conv.state in {
-            ConversationState.RESOLVED,
-            ConversationState.CLOSED,
-            ConversationState.OPTED_OUT,
-            ConversationState.HUMAN_REVIEW,
-        }:
+        if (
+            conv.human_takeover
+            or shipment.opted_out
+            or self.is_customer_opted_out(db, shipment.customer_phone_hash)
+            or conv.state
+            in {
+                ConversationState.RESOLVED,
+                ConversationState.CLOSED,
+                ConversationState.OPTED_OUT,
+                ConversationState.HUMAN_REVIEW,
+            }
+        ):
             return ReminderOutput(
                 conversation_id=conv.id,
                 state=conv.state,

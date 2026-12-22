@@ -1,5 +1,6 @@
 import json
 import random
+import re
 import time
 from collections.abc import Callable
 from typing import Any, Literal
@@ -8,11 +9,34 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel
 
+from app.core.logging import get_logger
 from app.core.pii import redact_text, sanitize_exception_message
 from app.integrations.llm.base import LLMProvider
 from app.integrations.llm.schemas import ExtractedTurn, LLMUsage, ReplyGenerationRequest
 
-_TRANSIENT_MARKERS = ("503", "502", "504", "500", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED")
+logger = get_logger(__name__)
+
+_RATE_LIMIT_MARKERS = ("429", "RESOURCE_EXHAUSTED", "RATE_LIMIT", "QUOTA")
+_TRANSIENT_MARKERS = ("503", "502", "504", "500", "UNAVAILABLE")
+_RETRY_DELAY_RE = re.compile(
+    r"(?:retry(?:\s+in|\s+after|Delay[\"':\s]*))[:\s]*(\d+(?:\.\d+)?)\s*s",
+    re.I,
+)
+
+
+def is_rate_limit_error(message: str) -> bool:
+    upper = message.upper()
+    return any(tok in upper for tok in _RATE_LIMIT_MARKERS)
+
+
+def extract_retry_delay_seconds(message: str) -> float | None:
+    match = _RETRY_DELAY_RE.search(message)
+    if not match:
+        return None
+    try:
+        return max(0.01, float(match.group(1)))
+    except ValueError:
+        return None
 
 
 def _clean_opt_str(value: str | None) -> str | None:
@@ -51,7 +75,7 @@ class _GeminiTurnSchema(BaseModel):
 
 
 class GeminiLLMProvider(LLMProvider):
-    """Gemini API provider with retries, PII scrubbing, and Pydantic validation."""
+    """Gemini API provider with rate-limit reset wait, retries, PII scrubbing, and schemas."""
 
     provider_name = "gemini"
 
@@ -62,6 +86,8 @@ class GeminiLLMProvider(LLMProvider):
         max_retries: int = 3,
         base_backoff_seconds: float = 0.5,
         sleep_fn: Callable[[float], None] = time.sleep,
+        rate_limit_wait_seconds: float = 62.0,
+        rate_limit_max_retries: int = 3,
     ) -> None:
         if not api_key:
             raise ValueError("GEMINI_API_KEY must be set when LLM_MODE=gemini")
@@ -71,19 +97,44 @@ class GeminiLLMProvider(LLMProvider):
         self._max_retries = max_retries
         self._base_backoff = base_backoff_seconds
         self._sleep = sleep_fn
+        self._rate_limit_wait_seconds = max(0.01, rate_limit_wait_seconds)
+        self._rate_limit_max_retries = max(0, rate_limit_max_retries)
+        self.rate_limit_waits = 0
 
     def _call_with_retry(self, call_fn: Callable[[], Any]) -> Any:
-        for attempt in range(self._max_retries + 1):
+        transient_attempt = 0
+        rate_limit_attempt = 0
+        while True:
             try:
                 return call_fn()
             except Exception as exc:
                 safe_msg = sanitize_exception_message(exc, (self._api_key,))
-                is_transient = any(tok in safe_msg for tok in _TRANSIENT_MARKERS)
-                if not is_transient or attempt >= self._max_retries:
+                if is_rate_limit_error(safe_msg):
+                    if rate_limit_attempt >= self._rate_limit_max_retries:
+                        raise RuntimeError(safe_msg) from None
+                    rate_limit_attempt += 1
+                    self.rate_limit_waits += 1
+                    parsed_wait = extract_retry_delay_seconds(safe_msg)
+                    delay = (
+                        min(parsed_wait, self._rate_limit_wait_seconds + 10.0)
+                        if parsed_wait is not None
+                        else self._rate_limit_wait_seconds
+                    )
+                    logger.warning(
+                        "Gemini rate limit hit; waiting %.2fs for quota reset (attempt %d/%d)",
+                        delay,
+                        rate_limit_attempt,
+                        self._rate_limit_max_retries,
+                    )
+                    self._sleep(delay)
+                    continue
+
+                is_transient = any(tok in safe_msg.upper() for tok in _TRANSIENT_MARKERS)
+                if not is_transient or transient_attempt >= self._max_retries:
                     raise RuntimeError(safe_msg) from None
-                delay = self._base_backoff * (2**attempt) + random.uniform(0.05, 0.25)
+                delay = self._base_backoff * (2**transient_attempt) + random.uniform(0.05, 0.25)
+                transient_attempt += 1
                 self._sleep(delay)
-        raise AssertionError("Unreachable")
 
     def extract_turn(
         self,

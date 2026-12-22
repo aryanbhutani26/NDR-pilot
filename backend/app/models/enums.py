@@ -66,3 +66,14 @@ class TimelineActor(StrEnum):
     OPERATOR = "operator"
     TMS = "tms"
     WORKER = "worker"
+
+
+class OutreachJobStatus(StrEnum):
+    PENDING = "PENDING"
+    IN_FLIGHT = "IN_FLIGHT"
+    DISPATCHED_DB_ONLY = "DISPATCHED_DB_ONLY"
+    PROVIDER_ACCEPTED = "PROVIDER_ACCEPTED"
+    DELIVERED = "DELIVERED"
+    AMBIGUOUS = "AMBIGUOUS"
+    FAILED_PERMANENT = "FAILED_PERMANENT"
+    SKIPPED = "SKIPPED"

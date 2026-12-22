@@ -60,3 +60,18 @@ All `/api/ops/*` routes require `Authorization: Bearer <OPS_API_TOKEN>` (`401 Un
 - `POST /api/ops/conversations/{conversation_id}/reply`: Operator manual reply (`{"operator_id": "...", "text": "..."}`).
 - `GET /api/ops/operations`: List TMS ledger operations (filterable by `status=AMBIGUOUS|FAILED|...`, `awb`, `operation_type`).
 - `GET /api/ops/workers/status`: Polling checkpoint status, ambiguous/failed operation counts, and pending reminder count.
+
+- `POST /api/ops/outreach/run`: Guarded controlled outreach scanner & dispatcher (`dry_run` defaults to `true`, `batch_size` 1..100, optional `brand`, `eligible_only` enforced `true`). Returns counts with zero PII (`candidates_found`, `eligible_candidates`, `ineligible_candidates`, `skipped_by_reason`, `jobs_created`, `already_contacted`, `already_queued`, `stale_superseded_events`, `potential_duplicate_customer_contacts`, `dispatched_count`, `db_only_count`, `provider_accepted_count`, `delivered_count`, `ambiguous_count`, `provider_failures`).
+- `GET /api/ops/outreach/jobs`: Lists durable `OutreachJob` outbox rows (`status`, `delivery_status`, `attempt_count`, `provider_name`, `provider_message_id`, `skip_reason`, `last_error`, `accepted_at`, `delivered_at`) without PII.
+
+### Additive Outreach Funnel Fields on `GET /api/ops/metrics`
+
+Existing `OpsMetricsResponse` fields remain unchanged for backward compatibility. The following additive fields separate ingestion, queuing, DB persistence, WhatsApp provider acceptance, delivery receipts, and rescues:
+
+- `ndrs_ingested_count`: Total NDR events persisted locally.
+- `eligible_for_outreach_count`: Current eligible uncontacted NDR events evaluated by `OutreachEligibilityService`.
+- `outreach_queued_count`: Durable `OutreachJob` rows in `PENDING`, `IN_FLIGHT`, or `AMBIGUOUS`.
+- `outreach_attempted_count`: `OutreachJob` rows with `attempt_count >= 1`.
+- `whatsapp_accepted_count`: `OutreachJob` rows accepted by a messaging provider (`PROVIDER_ACCEPTED` or `DELIVERED`, never `DISPATCHED_DB_ONLY`).
+- `whatsapp_delivered_count`: `OutreachJob` rows with confirmed `DELIVERED` receipt only.
+- `db_only_outreach_count`: Local `DB_ONLY` outreach messages/jobs without live WhatsApp BSP dispatch.

@@ -85,7 +85,7 @@ def test_prompt_injection_blocked_while_preserving_ordinary_customer_phrases(
     for msg in ordinary:
         assert detect_pre_llm_safety(msg, current_awb="DLVTEST1001").trigger is None
 
-    c2 = conv_svc.start_conversation(db_session, "DLVTEST1001", "k")
+    c2 = conv_svc.start_conversation(db_session, "DLVTEST1003", "k")
     ok_res = conv_svc.handle_customer_message(db_session, c2.conversation_id, ordinary[1], "k")
     assert ok_res.state == ConversationState.AWAITING_CONFIRMATION
 

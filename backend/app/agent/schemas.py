@@ -36,6 +36,9 @@ class AgentTurnOutput(BaseModel):
     tms_verified: bool = False
     human_takeover: bool = False
     opted_out: bool = False
+    already_existed: bool = False
+    delivery_status: str = "DB_ONLY"
+    provider_message_id: str | None = None
     cost_inr: Decimal = Decimal("0.0000")
 
 

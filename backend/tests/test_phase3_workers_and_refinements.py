@@ -105,8 +105,24 @@ def test_relative_dates_across_four_languages_and_sunday_window_never_writes_tms
         assert mock_tms.get_shipment("k", awb).status == "NDR_OPEN"
         assert db_session.scalar(select(func.count(TmsOperation.id))) == 0
 
-    # Out-of-window date (+5 days) never reaches TMS
-    start_en = conv_svc.start_conversation(db_session, "DLV-L-0", "k")
+    # Out-of-window date (+5 days) never reaches TMS (fresh event resets invalid-date counter)
+    extra_ev = NDREventDTO(
+        ndr_id="NDR-L-4",
+        awb="DLV-L-4",
+        brand="boAt",
+        reason_code="CUSTOMER_NOT_REACHABLE",
+        courier_remark="No answer",
+        attempt_no=1,
+        attempted_at=datetime(2026, 12, 18, 9, 45, 0, tzinfo=IST),
+        payment_mode="COD",
+        cod_amount=500,
+        customer=CustomerDTO(name="Cust", phone="9876543219", preferred_language="en"),
+        address=AddressDTO(line1="10 MG Road", city="Mumbai", pincode="400021"),
+        items=[ItemDTO(sku="S1", name="Item", qty=1)],
+    )
+    tms_svc._persist_ndr_event(db_session, extra_ev)
+    db_session.commit()
+    start_en = conv_svc.start_conversation(db_session, "DLV-L-4", "k")
     out_turn = conv_svc.handle_customer_message(
         db_session, start_en.conversation_id, "Deliver on 2026-12-25 morning", "k"
     )
