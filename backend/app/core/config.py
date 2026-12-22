@@ -1,8 +1,9 @@
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -67,9 +68,27 @@ class Settings(BaseSettings):
     # Evaluation API Gate (disabled by default outside eval environments)
     enable_eval_api: bool = False
 
-    # Operations Console Auth
+    # Operations Console Auth & CORS
     ops_auth_secret: str = Field(default="change-this-ops-secret", repr=False)
     ops_api_token: str = Field(default="dev-ops-token-change-me", repr=False)
+    cors_origins: str = ""
+
+    @model_validator(mode="after")
+    def _resolve_cloud_database_url(self) -> "Settings":
+        # Prefer Vercel/Neon POSTGRES_URL when DATABASE_URL is still the local dev default
+        raw = self.database_url
+        if "localhost" in raw and not os.environ.get("DATABASE_URL"):
+            raw = (
+                os.environ.get("POSTGRES_URL")
+                or os.environ.get("POSTGRES_PRISMA_URL")
+                or raw
+            )
+        if raw.startswith("postgres://"):
+            raw = "postgresql+psycopg://" + raw[len("postgres://") :]
+        elif raw.startswith("postgresql://"):
+            raw = "postgresql+psycopg://" + raw[len("postgresql://") :]
+        self.database_url = raw
+        return self
 
     # Business Metrics & SLA Thresholds
     cost_alert_threshold_inr: float = 10.0

@@ -1,4 +1,7 @@
+import os
+
 from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from redis import Redis
 from sqlalchemy import text
@@ -23,6 +26,16 @@ app = FastAPI(
 app.include_router(ops_router)
 app.include_router(eval_router)
 
+if settings.cors_origins.strip():
+    origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
 
 @app.exception_handler(Exception)
 def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
@@ -38,24 +51,34 @@ def unhandled_exception_handler(request: Request, exc: Exception) -> JSONRespons
 
 @app.get("/health")
 def health_check() -> dict[str, str | bool]:
-    """Verify PostgreSQL, Redis, and active TMS/LLM configuration."""
+    """Verify PostgreSQL, optional Redis, and active TMS/LLM configuration."""
     db_ok = False
-    redis_ok = False
+    redis_status = "unreachable"
 
     with SessionLocal() as db:
         db.execute(text("SELECT 1"))
         db_ok = True
 
-    redis_client = Redis.from_url(settings.redis_url, socket_connect_timeout=2)
-    try:
-        redis_ok = bool(redis_client.ping())
-    finally:
-        redis_client.close()
+    redis_optional = (
+        not settings.redis_url.strip()
+        or (os.environ.get("VERCEL") == "1" and "localhost" in settings.redis_url)
+    )
+    if redis_optional:
+        redis_status = "not_configured"
+        healthy = db_ok
+    else:
+        redis_client = Redis.from_url(settings.redis_url, socket_connect_timeout=2)
+        try:
+            if redis_client.ping():
+                redis_status = "connected"
+        finally:
+            redis_client.close()
+        healthy = db_ok and (redis_status == "connected")
 
     return {
-        "status": "ok" if (db_ok and redis_ok) else "degraded",
+        "status": "ok" if healthy else "degraded",
         "database": "connected" if db_ok else "unreachable",
-        "redis": "connected" if redis_ok else "unreachable",
+        "redis": redis_status,
         "tms_mode": settings.tms_mode,
         "llm_mode": settings.llm_mode,
         "eval_api_enabled": settings.enable_eval_api,

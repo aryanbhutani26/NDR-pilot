@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -70,7 +71,12 @@ def build_runtime_container(
     cfg = settings or get_settings()
     active_clock = clock or SystemClock(cfg.default_timezone)
     adapter = tms_adapter or build_tms_adapter(cfg, clock=active_clock)
-    if cfg.app_env == "test":
+    use_in_memory_limiter = (
+        cfg.app_env == "test"
+        or not cfg.redis_url.strip()
+        or (os.environ.get("VERCEL") == "1" and "localhost" in cfg.redis_url)
+    )
+    if use_in_memory_limiter:
         limiter: RateLimiter = InMemoryRateLimiter(max_requests=cfg.tms_rate_limit_per_min)
     else:
         redis_client = Redis.from_url(cfg.redis_url, socket_connect_timeout=1)

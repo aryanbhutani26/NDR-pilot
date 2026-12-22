@@ -21,3 +21,5 @@ evaluation/reports/*.md
 
 # OS
 .DS_Store
+.vercel
+.env*
