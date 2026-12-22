@@ -128,7 +128,9 @@ export function AnalyticsPage() {
               {formatINR(m.cost_per_rescued_inr)}
             </p>
             <p className="mt-1 text-xs text-slate-500">
-              Total spend: {formatINR(m.total_cost_inr)}
+              Actual: {formatINR(m.total_cost_inr)} (LLM:{" "}
+              {formatINR(m.llm_cost_inr ?? m.total_cost_inr)} · BSP:{" "}
+              {formatINR(m.verified_messaging_cost_inr ?? 0)})
             </p>
           </CardContent>
         </Card>

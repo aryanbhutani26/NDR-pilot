@@ -316,15 +316,63 @@ def get_ops_metrics(
     ]
     med_res = round(median(resolution_minutes), 2) if resolution_minutes else None
 
-    total_cost = sum((c.cost_inr for c in convs), Decimal("0.0000"))
+    _in_rate = Decimal("0.0150")
+    _out_rate = Decimal("0.0600")
+    _msg_rate = Decimal("0.1500")
+
+    verified_msg_counts = dict(
+        db.execute(
+            select(Message.conversation_id, func.count(Message.id))
+            .where(
+                Message.sender == MessageSender.AGENT,
+                Message.delivery_status.in_(["ACCEPTED", "DELIVERED"]),
+            )
+            .group_by(Message.conversation_id)
+        ).all()
+    )
+    db_only_msg_total = (
+        db.scalar(
+            select(func.count(Message.id)).where(
+                Message.sender == MessageSender.AGENT,
+                Message.delivery_status == "DB_ONLY",
+            )
+        )
+        or 0
+    )
+
+    llm_cost_total = Decimal("0.0000")
+    verified_msg_cost_total = Decimal("0.0000")
+    simulated_db_only_cost = (_msg_rate * Decimal(db_only_msg_total)).quantize(Decimal("0.0001"))
+
     cost_by_source: dict[str, Decimal] = {}
     lang_breakdown: dict[str, int] = {}
     for c in convs:
-        cost_by_source[c.cost_source] = (
-            cost_by_source.get(c.cost_source, Decimal("0.0000")) + c.cost_inr
+        c_llm = (
+            (Decimal(c.llm_input_tokens) / Decimal(1000)) * _in_rate
+            + (Decimal(c.llm_output_tokens) / Decimal(1000)) * _out_rate
+        ).quantize(Decimal("0.0001"))
+        c_verified_msg = (_msg_rate * Decimal(verified_msg_counts.get(c.id, 0))).quantize(
+            Decimal("0.0001")
         )
+        llm_cost_total += c_llm
+        verified_msg_cost_total += c_verified_msg
+        c_actual = c_llm + c_verified_msg
+        if c_actual > Decimal("0.0000"):
+            cost_by_source[c.cost_source] = (
+                cost_by_source.get(c.cost_source, Decimal("0.0000")) + c_actual
+            )
         lang_key = c.detected_language or "unknown"
         lang_breakdown[lang_key] = lang_breakdown.get(lang_key, 0) + 1
+
+    total_cost = (
+        llm_cost_total
+        + verified_msg_cost_total
+        + (
+            simulated_db_only_cost
+            if container.settings.bill_db_only_messaging
+            else Decimal("0.0000")
+        )
+    ).quantize(Decimal("0.0001"))
 
     reason_rows = db.execute(
         select(NdrEvent.reason_code, func.count(NdrEvent.id)).group_by(NdrEvent.reason_code)
@@ -453,6 +501,9 @@ def get_ops_metrics(
         sla_within_30m_rate=round(sla_ok / contacted_ndr, 4) if contacted_ndr else 0.0,
         median_resolution_minutes=med_res,
         total_cost_inr=total_cost,
+        llm_cost_inr=llm_cost_total,
+        verified_messaging_cost_inr=verified_msg_cost_total,
+        simulated_db_only_cost_inr=simulated_db_only_cost,
         cost_per_rescued_inr=cost_per_rescued,
         cost_alert_threshold_inr=threshold,
         cost_threshold_exceeded=threshold_exceeded,
@@ -772,27 +823,34 @@ def get_workers_status(
         or 0
     )
     cutoff = container.clock.now() - timedelta(minutes=15)
-    eligible_reminders = (
-        db.scalar(
-            select(func.count(Conversation.id))
-            .join(Shipment, Shipment.id == Conversation.shipment_id)
-            .where(
-                Conversation.human_takeover.is_(False),
-                Shipment.opted_out.is_(False),
-                Conversation.reminder_count == 0,
-                Conversation.state.in_(
-                    [
-                        ConversationState.CONTACTED,
-                        ConversationState.COLLECTING_INFO,
-                        ConversationState.AWAITING_CONFIRMATION,
-                    ]
-                ),
-                Conversation.last_outbound_at.is_not(None),
-                Conversation.last_outbound_at <= cutoff,
-            )
+    reminder_stmt = (
+        select(func.count(Conversation.id))
+        .join(Shipment, Shipment.id == Conversation.shipment_id)
+        .where(
+            Conversation.human_takeover.is_(False),
+            Shipment.opted_out.is_(False),
+            Conversation.reminder_count == 0,
+            Conversation.state.in_(
+                [
+                    ConversationState.CONTACTED,
+                    ConversationState.COLLECTING_INFO,
+                    ConversationState.AWAITING_CONFIRMATION,
+                ]
+            ),
+            Conversation.last_outbound_at.is_not(None),
+            Conversation.last_outbound_at <= cutoff,
         )
-        or 0
     )
+    if (
+        container.settings.messaging_mode == "db_only"
+        and container.settings.reminder_skip_db_only
+    ):
+        verified_conv_ids = select(Message.conversation_id).where(
+            Message.sender == MessageSender.AGENT,
+            Message.delivery_status.in_(["ACCEPTED", "DELIVERED"]),
+        )
+        reminder_stmt = reminder_stmt.where(Conversation.id.in_(verified_conv_ids))
+    eligible_reminders = db.scalar(reminder_stmt) or 0
     return WorkerStatusResponse(
         poller_status=cp.status if cp else "NOT_INITIALIZED",
         last_completed_page=cp.last_completed_page if cp else 0,

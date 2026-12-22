@@ -426,10 +426,14 @@ def evaluate_record_outcome(
     msg_cost = (Decimal(len(agent_msgs)) * _COST_PER_OUTBOUND_MSG_INR).quantize(
         Decimal("0.0001")
     )
-    llm_cost = max(Decimal("0.0000"), (conv.cost_inr - msg_cost).quantize(Decimal("0.0001")))
+    llm_cost = (
+        (Decimal(conv.llm_input_tokens) / Decimal(1000)) * Decimal("0.0150")
+        + (Decimal(conv.llm_output_tokens) / Decimal(1000)) * Decimal("0.0600")
+    ).quantize(Decimal("0.0001"))
     mock_cost = llm_cost if conv.cost_source == "mock" else Decimal("0.0000")
     gemini_cost = llm_cost if conv.cost_source == "gemini" else Decimal("0.0000")
     openai_cost = llm_cost if conv.cost_source == "openai" else Decimal("0.0000")
+    total_eval_cost = (msg_cost + llm_cost).quantize(Decimal("0.0001"))
 
     ndr_event = db.get(NdrEvent, conv.ndr_event_id)
 
@@ -522,7 +526,7 @@ def evaluate_record_outcome(
         gemini_llm_cost_inr=gemini_cost,
         openai_llm_cost_inr=openai_cost,
         messaging_cost_inr=msg_cost,
-        total_cost_inr=conv.cost_inr,
+        total_cost_inr=total_eval_cost,
         cost_source=conv.cost_source,
         safety=safety,
     )

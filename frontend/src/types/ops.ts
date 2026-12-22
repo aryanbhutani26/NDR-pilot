@@ -175,6 +175,9 @@ export interface OpsMetricsResponse {
   sla_within_30m_rate: number;
   median_resolution_minutes: number | null;
   total_cost_inr: string | number;
+  llm_cost_inr?: string | number;
+  verified_messaging_cost_inr?: string | number;
+  simulated_db_only_cost_inr?: string | number;
   cost_per_rescued_inr: string | number | null;
   cost_alert_threshold_inr: string | number;
   cost_threshold_exceeded: boolean;

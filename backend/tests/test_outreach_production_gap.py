@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import sessionmaker
 
 from app.core.clock import IST
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
 from app.core.database import get_db
 from app.core.dependencies import build_runtime_container, get_runtime_container
 from app.integrations.llm import GeminiLLMProvider, MockLLMProvider
@@ -563,3 +563,75 @@ def test_gemini_rate_limit_wait_and_batch_of_20_execution():
     assert max(order.index(i) for i in range(20, 40)) < min(
         order.index(i) for i in range(40, 60)
     )
+
+
+def test_db_only_cost_separation_and_reminder_suppression(
+    db_session, monkeypatch, sample_ndr_events, frozen_monday_clock
+):
+    from app.workers.reminder_worker import ReminderWorker
+
+    monkeypatch.setenv("OPS_API_TOKEN", "ops-cost-test-token")
+    monkeypatch.setenv("MESSAGING_MODE", "db_only")
+    monkeypatch.setenv("BILL_DB_ONLY_MESSAGING", "false")
+    monkeypatch.setenv("REMINDER_SKIP_DB_ONLY", "true")
+    get_settings.cache_clear()
+    cfg = get_settings()
+
+    # Run 2 DB-only outreach jobs + 1 BSP-accepted job + 1 delivered rescue
+    mock_tms = MockTMSClient(
+        events=sample_ndr_events,
+        fault_config=MockFaultConfig(rate_limit_per_min=500),
+        clock=frozen_monday_clock,
+    )
+    container_db = build_runtime_container(
+        settings=cfg,
+        clock=frozen_monday_clock,
+        tms_adapter=mock_tms,
+        messaging_provider=DatabaseOnlyWhatsAppProvider(),
+    )
+    container_db.tms_service.ingest_all_ndr_events(db_session, "k")
+
+    # Dispatch all 3 under db_only
+    w_db = OutreachWorker(dispatcher=container_db.outreach_dispatcher, clock=frozen_monday_clock)
+    w_db.run_once(db_session, batch_size=3, api_key="k")
+
+    # Advance 20 minutes: ReminderWorker(skip_db_only=True) MUST NOT bill or escalate DB_ONLY rows
+    frozen_monday_clock.advance(minutes=20)
+    rem_res = ReminderWorker(
+        conversation_service=container_db.conversation_service,
+        clock=frozen_monday_clock,
+        skip_db_only=True,
+    ).run_once(db_session)
+    assert rem_res.evaluated == 0
+    assert rem_res.reminders_sent == 0
+
+    # Simulate 1 responded & delivered rescue on DLVTEST1001
+    c1 = db_session.scalar(select(Conversation).where(Conversation.awb == "DLVTEST1001"))
+    assert c1 is not None
+    container_db.conversation_service.handle_customer_message(
+        db_session, c1.id, "Deliver tomorrow morning", "k"
+    )
+    container_db.conversation_service.handle_customer_message(
+        db_session, c1.id, "Yes, correct", "k"
+    )
+    container_db.tms_service.confirm_delivery_outcome(db_session, "DLVTEST1001", delivered=True)
+
+    def override_get_db():
+        yield db_session
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_runtime_container] = lambda: container_db
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer ops-cost-test-token"}
+    try:
+        m = client.get("/api/ops/metrics", headers=headers).json()
+        # DB_ONLY template rows must NOT inflate total_cost_inr or cost_per_rescued_inr!
+        assert float(m["simulated_db_only_cost_inr"]) > 0.0
+        assert float(m["verified_messaging_cost_inr"]) == 0.0
+        assert float(m["total_cost_inr"]) == float(m["llm_cost_inr"])
+        assert float(m["cost_per_rescued_inr"]) < 10.0
+        assert m["cost_threshold_exceeded"] is False
+        assert m["human_review_count"] == 0
+    finally:
+        app.dependency_overrides.clear()
+        get_settings.cache_clear()

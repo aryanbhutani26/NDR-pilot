@@ -170,13 +170,20 @@ class ConversationService:
             return active
         return "mock" if isinstance(self._llm, MockLLMProvider) else "gemini"
 
+    def _current_outbound_delivery_status(self) -> str:
+        return "DB_ONLY" if self._messaging.provider_name == "db_only" else "ACCEPTED"
+
     def _compute_llm_cost(self, input_tokens: int, output_tokens: int) -> Decimal:
         llm_cost = (Decimal(input_tokens) / Decimal(1000)) * _COST_PER_1K_INPUT_INR + (
             Decimal(output_tokens) / Decimal(1000)
         ) * _COST_PER_1K_OUTPUT_INR
         return llm_cost.quantize(Decimal("0.0001"))
 
-    def _compute_msg_cost(self, messages_sent: int) -> Decimal:
+    def _compute_msg_cost(
+        self, messages_sent: int, *, delivery_status: str = "DB_ONLY"
+    ) -> Decimal:
+        if delivery_status == "DB_ONLY" and not self._settings.bill_db_only_messaging:
+            return Decimal("0.0000")
         return (Decimal(messages_sent) * _COST_PER_OUTBOUND_MSG_INR).quantize(Decimal("0.0001"))
 
     def _select_initial_language(
@@ -310,6 +317,18 @@ class ConversationService:
             opener = sanitize_outbound_reply(opener_override, opener)
 
         now = self._clock.now()
+        delivery_status = (
+            send_result.delivery_status
+            if send_result
+            else self._current_outbound_delivery_status()
+        )
+        provider_name = (
+            send_result.provider_name if send_result else self._messaging.provider_name
+        )
+        provider_msg_id = send_result.provider_message_id if send_result else None
+        accepted_at = send_result.accepted_at if send_result else None
+        delivered_at = send_result.delivered_at if send_result else None
+
         conv = Conversation(
             shipment_id=shipment.id,
             ndr_event_id=ndr_event.id,
@@ -320,8 +339,12 @@ class ConversationService:
             brand_policy_snapshot=policy.model_dump(mode="json"),
             is_eval=is_eval,
             last_outbound_at=now,
-            cost_inr=self._compute_msg_cost(1),
-            cost_source=self._cost_source_label(),
+            cost_inr=self._compute_msg_cost(1, delivery_status=delivery_status),
+            cost_source=(
+                "db_only"
+                if delivery_status == "DB_ONLY" and not self._settings.bill_db_only_messaging
+                else self._cost_source_label()
+            ),
         )
         try:
             with db.begin_nested():
@@ -345,14 +368,6 @@ class ConversationService:
                 minutes=self._settings.sla_contact_minutes
             )
             ndr_event.sla_breached = now > sla_deadline
-
-        delivery_status = send_result.delivery_status if send_result else "DB_ONLY"
-        provider_name = (
-            send_result.provider_name if send_result else self._messaging.provider_name
-        )
-        provider_msg_id = send_result.provider_message_id if send_result else None
-        accepted_at = send_result.accepted_at if send_result else None
-        delivered_at = send_result.delivered_at if send_result else None
 
         db.add(
             Message(
@@ -825,8 +840,9 @@ class ConversationService:
             **decision.reply_params,
         )
         reply = sanitize_outbound_reply(reply, fallback_reply)
+        out_status = self._current_outbound_delivery_status()
         conv.last_outbound_at = self._clock.now()
-        conv.cost_inr += self._compute_msg_cost(1)
+        conv.cost_inr += self._compute_msg_cost(1, delivery_status=out_status)
         db.add(
             Message(
                 conversation_id=conv.id,
@@ -834,6 +850,8 @@ class ConversationService:
                 content=reply,
                 language=decision.language,
                 redacted_summary=f"Agent reply ({decision.reply_key})",
+                provider_name=self._messaging.provider_name,
+                delivery_status=out_status,
             )
         )
         db.commit()
@@ -1126,8 +1144,9 @@ class ConversationService:
         operation_ref: str | None = None,
     ) -> AgentTurnOutput:
         safe_reply = sanitize_outbound_reply(reply, reply)
+        out_status = self._current_outbound_delivery_status()
         conv.last_outbound_at = self._clock.now()
-        conv.cost_inr += self._compute_msg_cost(1)
+        conv.cost_inr += self._compute_msg_cost(1, delivery_status=out_status)
         db.add(
             Message(
                 conversation_id=conv.id,
@@ -1135,6 +1154,8 @@ class ConversationService:
                 content=safe_reply,
                 language=lang,
                 redacted_summary=timeline_summary,
+                provider_name=self._messaging.provider_name,
+                delivery_status=out_status,
             )
         )
         db.add(
@@ -1202,10 +1223,11 @@ class ConversationService:
         now = self._clock.now()
         lang = conv.detected_language or policy.default_language
         if conv.reminder_count < max_reminders:
+            out_status = self._current_outbound_delivery_status()
             conv.reminder_count = 1
             conv.reminder_sent_at = now
             conv.last_outbound_at = now
-            conv.cost_inr += self._compute_msg_cost(1)
+            conv.cost_inr += self._compute_msg_cost(1, delivery_status=out_status)
             msg = render_message(
                 lang,
                 "reminder",
@@ -1220,6 +1242,8 @@ class ConversationService:
                     content=msg,
                     language=lang,
                     redacted_summary="One-time non-response reminder",
+                    provider_name=self._messaging.provider_name,
+                    delivery_status=out_status,
                 )
             )
             db.add(

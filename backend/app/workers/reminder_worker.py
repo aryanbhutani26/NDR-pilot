@@ -5,8 +5,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.clock import Clock, SystemClock
-from app.models.entities import Conversation, Shipment
-from app.models.enums import ConversationState, TimelineActor
+from app.models.entities import Conversation, Message, Shipment
+from app.models.enums import ConversationState, MessageSender, TimelineActor
 from app.services.conversation_service import ConversationService
 
 
@@ -25,14 +25,16 @@ class ReminderWorker:
         conversation_service: ConversationService,
         clock: Clock | None = None,
         silence_minutes: int = 15,
+        skip_db_only: bool = False,
     ) -> None:
         self._conv_svc = conversation_service
         self._clock = clock or SystemClock()
         self._silence_minutes = silence_minutes
+        self._skip_db_only = skip_db_only
 
     def run_once(self, db: Session, batch_limit: int = 100) -> ReminderRunResult:
         cutoff = self._clock.now() - timedelta(minutes=self._silence_minutes)
-        candidates = db.scalars(
+        stmt = (
             select(Conversation)
             .join(Shipment, Shipment.id == Conversation.shipment_id)
             .where(
@@ -50,7 +52,15 @@ class ReminderWorker:
             )
             .order_by(Conversation.last_outbound_at.asc())
             .limit(batch_limit)
-        ).all()
+        )
+        if self._skip_db_only:
+            verified_conv_ids = select(Message.conversation_id).where(
+                Message.sender == MessageSender.AGENT,
+                Message.delivery_status.in_(["ACCEPTED", "DELIVERED"]),
+            )
+            stmt = stmt.where(Conversation.id.in_(verified_conv_ids))
+
+        candidates = db.scalars(stmt).all()
 
         evaluated = 0
         reminders_sent = 0

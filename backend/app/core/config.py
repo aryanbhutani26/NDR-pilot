@@ -107,6 +107,8 @@ class Settings(BaseSettings):
     # Business Metrics & SLA Thresholds
     cost_alert_threshold_inr: float = 10.0
     sla_contact_minutes: int = 30
+    bill_db_only_messaging: bool = False
+    reminder_skip_db_only: bool = True
 
 
 @lru_cache

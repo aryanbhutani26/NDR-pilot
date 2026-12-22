@@ -171,7 +171,7 @@ export function OverviewPage() {
         <KpiCard
           label="Cost Per Rescued Delivery"
           value={formatINR(m.cost_per_rescued_inr)}
-          hint={`Total: ${formatINR(m.total_cost_inr)} · Median resolution: ${formatDurationMinutes(m.median_resolution_minutes)}`}
+          hint={`Actual: ${formatINR(m.total_cost_inr)} (LLM: ${formatINR(m.llm_cost_inr ?? m.total_cost_inr)} · BSP: ${formatINR(m.verified_messaging_cost_inr ?? 0)})${Number(m.simulated_db_only_cost_inr ?? 0) > 0 ? ` · DB-only ref: ${formatINR(m.simulated_db_only_cost_inr)}` : ""} · Median: ${formatDurationMinutes(m.median_resolution_minutes)}`}
         />
       </div>
 

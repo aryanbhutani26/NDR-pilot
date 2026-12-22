@@ -39,7 +39,12 @@ def run_worker_cycle(
         outreach_dispatcher=dispatcher,
     )
     outreach = OutreachWorker(dispatcher=rt.outreach_dispatcher, clock=rt.clock)
-    reminders = ReminderWorker(conversation_service=rt.conversation_service, clock=rt.clock)
+    skip_db_only = cfg.messaging_mode == "db_only" and cfg.reminder_skip_db_only
+    reminders = ReminderWorker(
+        conversation_service=rt.conversation_service,
+        clock=rt.clock,
+        skip_db_only=skip_db_only,
+    )
     reconciler = ReconciliationWorker(tms_service=rt.tms_service, clock=rt.clock)
 
     def _run_with_session(session: Session) -> dict[str, Any]:

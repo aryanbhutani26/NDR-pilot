@@ -168,6 +168,9 @@ class OpsMetricsResponse(BaseModel):
     sla_within_30m_rate: float
     median_resolution_minutes: float | None
     total_cost_inr: Decimal
+    llm_cost_inr: Decimal = Decimal("0.0000")
+    verified_messaging_cost_inr: Decimal = Decimal("0.0000")
+    simulated_db_only_cost_inr: Decimal = Decimal("0.0000")
     cost_per_rescued_inr: Decimal | None
     cost_alert_threshold_inr: Decimal
     cost_threshold_exceeded: bool
