@@ -43,8 +43,8 @@ def cron_worker_cycle(
     summary = run_worker_cycle(
         db=db,
         container=container,
-        max_pages=5,
-        max_outreach_batches=5,
+        max_pages=2,
+        max_outreach_batches=2,
         batch_size=settings.outreach_batch_size,
     )
     logger.info(

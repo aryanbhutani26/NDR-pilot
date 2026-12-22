@@ -44,10 +44,26 @@ from app.models.enums import (
     ShipmentStatus,
     TimelineActor,
 )
-from app.services.brand_config import BrandConfigService, BrandPolicyValidationError
+from app.services.brand_config import (
+    BrandConfigService,
+    BrandPolicyValidationError,
+    ResolvedBrandPolicy,
+)
 from app.services.conversation_service import ConversationService
 
 logger = get_logger(__name__)
+
+
+@dataclass
+class _ScanPrefetchCache:
+    latest_ndr_by_ship: dict[uuid.UUID, tuple[object, int, str]]
+    conv_ndr_ids: set[uuid.UUID]
+    jobs_by_ndr_id: dict[uuid.UUID, OutreachJob]
+    opted_out_hashes: set[str]
+    ship_convs: dict[uuid.UUID, list[Conversation]]
+    brand_rows: dict[str, BrandConfig]
+    brand_policies: dict[str, ResolvedBrandPolicy | Exception]
+    active_customer_hashes: set[str]
 
 _TERMINAL_OR_PROGRESSED_STATUS_REASONS: dict[ShipmentStatus, str] = {
     ShipmentStatus.DELIVERED_RESCUED: "SHIPMENT_ALREADY_DELIVERED",
@@ -115,15 +131,12 @@ class OutreachEligibilityService:
         shipment: Shipment,
         *,
         seen_phone_hashes_in_batch: set[str] | None = None,
+        cache: _ScanPrefetchCache | None = None,
     ) -> EligibilityResult:
         # 1. Check whether a newer NDR event supersedes this candidate on the same shipment
-        sibling_ndrs = db.scalars(
-            select(NdrEvent).where(NdrEvent.shipment_id == shipment.id)
-        ).all()
-        for other in sibling_ndrs:
-            if other.id == ndr_event.id:
-                continue
-            if (other.attempted_at, other.attempt_no, str(other.id)) > (
+        if cache is not None:
+            latest_key = cache.latest_ndr_by_ship.get(shipment.id)
+            if latest_key is not None and latest_key > (
                 ndr_event.attempted_at,
                 ndr_event.attempt_no,
                 str(ndr_event.id),
@@ -133,15 +146,38 @@ class OutreachEligibilityService:
                     skip_reason="SUPERSEDED_BY_NEWER_NDR",
                     stale_superseded=True,
                 )
+        else:
+            sibling_ndrs = db.scalars(
+                select(NdrEvent).where(NdrEvent.shipment_id == shipment.id)
+            ).all()
+            for other in sibling_ndrs:
+                if other.id == ndr_event.id:
+                    continue
+                if (other.attempted_at, other.attempt_no, str(other.id)) > (
+                    ndr_event.attempted_at,
+                    ndr_event.attempt_no,
+                    str(ndr_event.id),
+                ):
+                    return EligibilityResult(
+                        eligible=False,
+                        skip_reason="SUPERSEDED_BY_NEWER_NDR",
+                        stale_superseded=True,
+                    )
 
         # 2. Check existing non-eval conversation for this specific NDR event
-        existing_ndr_conv = db.scalar(
-            select(Conversation).where(
-                Conversation.ndr_event_id == ndr_event.id,
-                Conversation.is_eval.is_(False),
+        if cache is not None:
+            has_ndr_conv = ndr_event.id in cache.conv_ndr_ids
+        else:
+            has_ndr_conv = (
+                db.scalar(
+                    select(Conversation.id).where(
+                        Conversation.ndr_event_id == ndr_event.id,
+                        Conversation.is_eval.is_(False),
+                    )
+                )
+                is not None
             )
-        )
-        if existing_ndr_conv is not None:
+        if has_ndr_conv:
             return EligibilityResult(
                 eligible=False,
                 skip_reason="EXISTING_CONVERSATION",
@@ -149,8 +185,10 @@ class OutreachEligibilityService:
             )
 
         # 3. Check existing OutreachJob for this NDR event
-        existing_job = db.scalar(
-            select(OutreachJob).where(OutreachJob.ndr_event_id == ndr_event.id)
+        existing_job = (
+            cache.jobs_by_ndr_id.get(ndr_event.id)
+            if cache is not None
+            else db.scalar(select(OutreachJob).where(OutreachJob.ndr_event_id == ndr_event.id))
         )
         if existing_job is not None:
             if existing_job.status in {
@@ -187,12 +225,17 @@ class OutreachEligibilityService:
         if shipment.opted_out:
             return EligibilityResult(eligible=False, skip_reason="SHIPMENT_OPTED_OUT")
 
-        global_opt_out = db.scalar(
-            select(CustomerOptOut.id).where(
-                CustomerOptOut.customer_phone_hash == shipment.customer_phone_hash
+        is_global_opt_out = (
+            shipment.customer_phone_hash in cache.opted_out_hashes
+            if cache is not None
+            else db.scalar(
+                select(CustomerOptOut.id).where(
+                    CustomerOptOut.customer_phone_hash == shipment.customer_phone_hash
+                )
             )
+            is not None
         )
-        if global_opt_out is not None:
+        if is_global_opt_out:
             return EligibilityResult(eligible=False, skip_reason="CUSTOMER_GLOBAL_OPTED_OUT")
 
         # 5. Terminal / progressed shipment statuses
@@ -207,12 +250,16 @@ class OutreachEligibilityService:
             )
 
         # 6. Active conversation or human takeover anywhere on this shipment
-        ship_convs = db.scalars(
-            select(Conversation).where(
-                Conversation.shipment_id == shipment.id,
-                Conversation.is_eval.is_(False),
-            )
-        ).all()
+        ship_convs = (
+            cache.ship_convs.get(shipment.id, [])
+            if cache is not None
+            else db.scalars(
+                select(Conversation).where(
+                    Conversation.shipment_id == shipment.id,
+                    Conversation.is_eval.is_(False),
+                )
+            ).all()
+        )
         for conv in ship_convs:
             if conv.human_takeover or conv.state == ConversationState.HUMAN_REVIEW:
                 return EligibilityResult(eligible=False, skip_reason="HUMAN_TAKEOVER_ACTIVE")
@@ -228,14 +275,30 @@ class OutreachEligibilityService:
                 )
 
         # 7. Brand configuration active & language permitted
-        brand_row = db.scalar(select(BrandConfig).where(BrandConfig.name == shipment.brand))
+        brand_row = (
+            cache.brand_rows.get(shipment.brand)
+            if cache is not None
+            else db.scalar(select(BrandConfig).where(BrandConfig.name == shipment.brand))
+        )
         if brand_row is not None and not brand_row.active:
             return EligibilityResult(eligible=False, skip_reason="BRAND_INACTIVE")
 
-        try:
-            policy = self._brands.resolve_for_brand(db, shipment.brand)
-        except BrandPolicyValidationError:
-            return EligibilityResult(eligible=False, skip_reason="BRAND_POLICY_INVALID")
+        if cache is not None:
+            cached_pol = cache.brand_policies.get(shipment.brand)
+            if cached_pol is None:
+                try:
+                    cached_pol = self._brands.resolve_for_brand(db, shipment.brand)
+                except BrandPolicyValidationError as exc:
+                    cached_pol = exc
+                cache.brand_policies[shipment.brand] = cached_pol
+            if isinstance(cached_pol, Exception):
+                return EligibilityResult(eligible=False, skip_reason="BRAND_POLICY_INVALID")
+            policy = cached_pol
+        else:
+            try:
+                policy = self._brands.resolve_for_brand(db, shipment.brand)
+            except BrandPolicyValidationError:
+                return EligibilityResult(eligible=False, skip_reason="BRAND_POLICY_INVALID")
 
         if shipment.preferred_language and not policy.is_language_supported(
             shipment.preferred_language
@@ -251,6 +314,9 @@ class OutreachEligibilityService:
             and shipment.customer_phone_hash in seen_phone_hashes_in_batch
         ):
             duplicate_customer = True
+        elif cache is not None:
+            if shipment.customer_phone_hash in cache.active_customer_hashes:
+                duplicate_customer = True
         else:
             other_ship_ids = db.scalars(
                 select(Shipment.id).where(
@@ -318,6 +384,61 @@ class OutreachDispatcherService:
         self._sleep = sleep_fn
         self._rng = rng or random.Random(42)
 
+    def _build_scan_cache(
+        self, db: Session, rows: list[tuple[NdrEvent, Shipment]]
+    ) -> _ScanPrefetchCache:
+        latest_ndr_by_ship: dict[uuid.UUID, tuple[object, int, str]] = {}
+        for ndr_ev, _ in rows:
+            cand = (ndr_ev.attempted_at, ndr_ev.attempt_no, str(ndr_ev.id))
+            prev = latest_ndr_by_ship.get(ndr_ev.shipment_id)
+            if prev is None or cand > prev:
+                latest_ndr_by_ship[ndr_ev.shipment_id] = cand
+
+        all_convs = db.scalars(
+            select(Conversation).where(Conversation.is_eval.is_(False))
+        ).all()
+        conv_ndr_ids = {c.ndr_event_id for c in all_convs}
+        ship_convs: dict[uuid.UUID, list[Conversation]] = {}
+        active_ship_ids: set[uuid.UUID] = set()
+        for c in all_convs:
+            ship_convs.setdefault(c.shipment_id, []).append(c)
+            active_ship_ids.add(c.shipment_id)
+
+        all_jobs = db.scalars(select(OutreachJob)).all()
+        jobs_by_ndr_id = {j.ndr_event_id: j for j in all_jobs}
+        for j in all_jobs:
+            if j.status in {
+                OutreachJobStatus.PENDING,
+                OutreachJobStatus.IN_FLIGHT,
+                OutreachJobStatus.AMBIGUOUS,
+                OutreachJobStatus.DISPATCHED_DB_ONLY,
+                OutreachJobStatus.PROVIDER_ACCEPTED,
+                OutreachJobStatus.DELIVERED,
+            }:
+                active_ship_ids.add(j.shipment_id)
+
+        opted_out_hashes = set(db.scalars(select(CustomerOptOut.customer_phone_hash)).all())
+        brand_rows = {b.name: b for b in db.scalars(select(BrandConfig)).all()}
+        active_customer_hashes = (
+            set(
+                db.scalars(
+                    select(Shipment.customer_phone_hash).where(Shipment.id.in_(active_ship_ids))
+                ).all()
+            )
+            if active_ship_ids
+            else set()
+        )
+        return _ScanPrefetchCache(
+            latest_ndr_by_ship=latest_ndr_by_ship,
+            conv_ndr_ids=conv_ndr_ids,
+            jobs_by_ndr_id=jobs_by_ndr_id,
+            opted_out_hashes=opted_out_hashes,
+            ship_convs=ship_convs,
+            brand_rows=brand_rows,
+            brand_policies={},
+            active_customer_hashes=active_customer_hashes,
+        )
+
     def scan_and_enqueue(
         self,
         db: Session,
@@ -336,15 +457,20 @@ class OutreachDispatcherService:
         if brand:
             stmt = stmt.where(Shipment.brand == brand)
 
-        rows = db.execute(stmt).all()
+        raw_rows = [(ndr_ev, ship) for ndr_ev, ship in db.execute(stmt).all()]
+        cache = self._build_scan_cache(db, raw_rows)
         skip_counts: Counter[str] = Counter()
         seen_hashes: set[str] = set()
         now = self._clock.now()
 
-        for ndr_ev, ship in rows:
+        for ndr_ev, ship in raw_rows:
             report.candidates_found += 1
             res = self._eligibility.evaluate_candidate(
-                db, ndr_ev, ship, seen_phone_hashes_in_batch=seen_hashes
+                db,
+                ndr_ev,
+                ship,
+                seen_phone_hashes_in_batch=seen_hashes,
+                cache=cache,
             )
             if res.duplicate_customer_contact:
                 report.potential_duplicate_customer_contacts += 1

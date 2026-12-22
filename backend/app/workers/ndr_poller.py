@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.core.clock import Clock, SystemClock
 from app.core.logging import get_logger
 from app.core.pii import sanitize_exception_message
-from app.models.entities import PollingCheckpoint
+from app.models.entities import NdrEvent, PollingCheckpoint
 from app.services.outreach_service import OutreachDispatcherService
 from app.services.tms_service import ReliableTMSService
 
@@ -128,11 +128,23 @@ class NdrPollingWorker:
                 pages_fetched += 1
                 page_events_created = 0
                 last_ndr_id: str | None = None
+                page_ndr_ids = [d.ndr_id for d in batch.items]
+                existing_ndr_ids = (
+                    set(
+                        db.scalars(
+                            select(NdrEvent.ndr_id).where(NdrEvent.ndr_id.in_(page_ndr_ids))
+                        ).all()
+                    )
+                    if page_ndr_ids
+                    else set()
+                )
                 for dto in batch.items:
-                    created_ev, _ = self._tms._persist_ndr_event(db, dto)
-                    if created_ev:
-                        events_created += 1
-                        page_events_created += 1
+                    if dto.ndr_id not in existing_ndr_ids:
+                        created_ev, _ = self._tms._persist_ndr_event(db, dto)
+                        if created_ev:
+                            events_created += 1
+                            page_events_created += 1
+                            existing_ndr_ids.add(dto.ndr_id)
                     last_ndr_id = dto.ndr_id
 
                 cp = db.scalar(
@@ -171,7 +183,7 @@ class NdrPollingWorker:
             cp.locked_by = None
             cp.lock_expires_at = None
             db.commit()
-            if self._outreach_dispatcher is not None:
+            if self._outreach_dispatcher is not None and events_created > 0:
                 self._outreach_dispatcher.scan_and_enqueue(db, dry_run=False)
         except Exception as exc:
             db.rollback()

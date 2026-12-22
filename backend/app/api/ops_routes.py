@@ -893,8 +893,8 @@ def run_worker_cycle_ops(
     summary = run_worker_cycle(
         db=db,
         container=container,
-        max_pages=5,
-        max_outreach_batches=5,
+        max_pages=2,
+        max_outreach_batches=2,
         batch_size=container.settings.outreach_batch_size,
     )
     return {"ok": True, **summary}
