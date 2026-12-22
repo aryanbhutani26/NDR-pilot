@@ -50,10 +50,12 @@ async function requestJson<T>(
     token?: string;
     params?: Record<string, string | number | boolean | undefined>;
     body?: unknown;
+    timeoutMs?: number;
   } = {},
 ): Promise<T> {
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timeoutDuration = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  const timer = window.setTimeout(() => controller.abort(), timeoutDuration);
 
   const headers: Record<string, string> = {
     Accept: "application/json",
@@ -209,6 +211,7 @@ export const opsApi = {
     requestJson<WorkerCycleRunResponse>("/api/ops/workers/run-once", {
       method: "POST",
       token,
+      timeoutMs: 45000,
     }),
 
   createOpsSession: (operatorId: string, token: string) =>

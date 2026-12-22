@@ -46,6 +46,7 @@ def cron_worker_cycle(
         max_pages=2,
         max_outreach_batches=2,
         batch_size=settings.outreach_batch_size,
+        reminder_batch_limit=40,
     )
     logger.info(
         "Cron worker cycle completed: events_created=%s dispatched=%s",

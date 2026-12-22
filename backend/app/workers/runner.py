@@ -25,6 +25,7 @@ def run_worker_cycle(
     max_pages: int = 5,
     max_outreach_batches: int = 5,
     batch_size: int | None = None,
+    reminder_batch_limit: int = 50,
 ) -> dict[str, Any]:
     """Execute one full poll -> enqueue/dispatch (in batches of 20) -> reminder -> reconcile."""
     cfg = container.settings if container is not None else get_settings()
@@ -76,7 +77,7 @@ def run_worker_cycle(
             ):
                 break
 
-        rem_res = reminders.run_once(session)
+        rem_res = reminders.run_once(session, batch_limit=reminder_batch_limit)
         rec_res = reconciler.run_once(session, api_key=cfg.tms_api_key)
 
         return {
