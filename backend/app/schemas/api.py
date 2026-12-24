@@ -1,7 +1,7 @@
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -244,3 +244,11 @@ class OpsSessionLoginRequest(BaseModel):
 class OpsSessionResponse(BaseModel):
     authenticated: bool
     operator_id: str | None = None
+    role: Literal["operator", "reviewer"] | None = None
+
+
+class ReviewerDemoConfigResponse(BaseModel):
+    enabled: bool
+    operator_id: str
+    passcode_configured: bool
+    restricted_actions: list[str]

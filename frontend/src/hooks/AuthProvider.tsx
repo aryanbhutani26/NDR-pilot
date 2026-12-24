@@ -25,7 +25,11 @@ export function AuthProvider({
       .then((res) => {
         if (!active) return;
         if (res?.authenticated && res.operator_id) {
-          setSession({ operatorId: res.operator_id, token: "__cookie_session__" });
+          setSession({
+            operatorId: res.operator_id,
+            token: "__cookie_session__",
+            role: res.role === "reviewer" ? "reviewer" : "operator",
+          });
         }
       })
       .catch(() => {
@@ -50,7 +54,19 @@ export function AuthProvider({
     setSession({
       operatorId: usesCookie && res.operator_id ? res.operator_id : cleanOperator,
       token: usesCookie ? "__cookie_session__" : cleanToken,
+      role: res?.role === "reviewer" ? "reviewer" : "operator",
     });
+  }, []);
+
+  const signInAsReviewer = useCallback(async () => {
+    const res = await opsApi.createReviewerDemoSession();
+    if (res?.authenticated && res.operator_id) {
+      setSession({
+        operatorId: res.operator_id,
+        token: "__cookie_session__",
+        role: "reviewer",
+      });
+    }
   }, []);
 
   const signOut = useCallback(() => {
@@ -64,9 +80,10 @@ export function AuthProvider({
       isAuthenticated: Boolean(session?.operatorId && session?.token),
       isCheckingSession,
       signIn,
+      signInAsReviewer,
       signOut,
     }),
-    [session, isCheckingSession, signIn, signOut],
+    [session, isCheckingSession, signIn, signInAsReviewer, signOut],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

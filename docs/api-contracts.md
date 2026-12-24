@@ -45,7 +45,11 @@ Disabled by default (`404 Not Found` when `ENABLE_EVAL_API=false`). `tms_api_key
 - Synchronous completion guarantee: returns only after intent extraction, validation, TMS write-back (when confirmed), and verification complete.
 
 ## 3. Operations Console APIs (Bearer Auth Required)
-All `/api/ops/*` routes require `Authorization: Bearer <OPS_API_TOKEN>` (`401 Unauthorized` otherwise). Raw phone numbers are never returned (`customer_phone_masked` only).
+All `/api/ops/*` routes require `Authorization: Bearer <OPS_API_TOKEN>` (or valid `ndr_ops_session` `HttpOnly` cookie; `401 Unauthorized` otherwise). Raw phone numbers are never returned (`customer_phone_masked` only).
+
+- `POST /api/ops/auth/session` / `GET /api/ops/auth/session` / `DELETE /api/ops/auth/session`: Exchange `OPS_API_TOKEN` (full `operator` role) or optional `OPS_REVIEWER_TOKEN` (scoped `reviewer` role) for an `HttpOnly` HMAC-signed cookie (`ndr_ops_session`).
+- `GET /api/ops/auth/demo` / `POST /api/ops/auth/demo`: Public metadata and 1-click Hackathon Reviewer session endpoint (gated by `ENABLE_REVIEWER_DEMO=true`; mints a `reviewer` cookie without exposing secrets).
+- **Reviewer Role Restriction (`403 Forbidden`):** Reviewer sessions can inspect all `/api/ops/*` views and execute Human Takeover / Release / Reply, while batch LLM-spending triggers (`POST /api/ops/workers/run-once` and `POST /api/ops/outreach/run`) are blocked (`403`) unless authenticated with the full `OPS_API_TOKEN`.
 
 > **Deployment Note (CORS & Session Auth):** Local development relies on Vite's `/api` and `/health` proxy (`http://127.0.0.1:8000`). Cross-origin production deployments require configurable `CORSMiddleware` (`CORS_ORIGINS`) and migrating from the shared pilot `OPS_API_TOKEN` to per-operator short-lived session auth (`HttpOnly` cookie / OIDC JWT).
 

@@ -2,6 +2,22 @@
 
 Intelligent, multilingual COD Non-Delivery Report (NDR) recovery platform with deterministic workflow orchestration, idempotent TMS write-back reconciliation, background workers, and a live Operations Console.
 
+## Live Demo & Hackathon Reviewer Access
+
+- **Live Operations Console:** https://dellivery-ndr-rescue-two.vercel.app
+
+Reviewers can access the live Operations Console using either option below (without needing the private admin `OPS_API_TOKEN`):
+
+1. **1-Click Sign-In (Fastest):** Click **"Continue as Reviewer (Demo Mode)"** on the sign-in page to start a cookie-backed session as `reviewer.ops`.
+2. **Manual Login Form:**
+   - **Operator ID:** `reviewer.ops` *(or any reviewer identifier recorded on audit trails)*
+   - **Operations Bearer Token (Password):** `dellivery-reviewer-2026` *(dedicated revocable hackathon demo token configured via `OPS_REVIEWER_TOKEN`; admin `OPS_API_TOKEN` stays private)*
+
+### Reviewer Mode Permissions & Blocked Access
+
+- **Enabled:** View Overview KPIs & cost accounting, Shipments (search, filters, timelines, TMS operations), Conversations (multilingual histories, **Human Takeover**, **Manual Reply**, **Release**), Pilot Analytics, and Workers & System Health.
+- **Explicitly Blocked (`403 Forbidden`):** **`Sync & Outreach Now`** (`POST /api/ops/workers/run-once`) and **`POST /api/ops/outreach/run`** are intentionally blocked in Reviewer Demo Mode (both in the UI and enforced server-side) to protect live Gemini/OpenAI LLM quota from unauthenticated or public abuse. Scheduled polling and TMS webhook ingestion keep live records updated independently.
+
 ## Prerequisites
 
 - **Python:** 3.12 (`uv` package manager)
@@ -25,6 +41,9 @@ cp frontend/.env.example frontend/.env
 - `LLM_MODE`: `mock` (offline deterministic parser) or `gemini` (requires `GEMINI_API_KEY`)
 - `ENABLE_EVAL_API`: `false` by default (`true` enables `/api/eval/*`)
 - `OPS_API_TOKEN`: Shared pilot Bearer token for `/api/ops/*`
+- `ENABLE_REVIEWER_DEMO`: Enables 1-click Hackathon Reviewer Demo sign-in (`false` by default)
+- `OPS_REVIEWER_TOKEN`: Optional dedicated revocable reviewer passcode (logs in with restricted `reviewer` role)
+- `REVIEWER_OPERATOR_ID`: Operator ID assigned to 1-click reviewer sessions (default `reviewer.ops`)
 
 ### Key Frontend Environment Variables (`frontend/.env`)
 - `VITE_API_BASE_URL`: Leave empty in local development to use Vite's `/api` and `/health` proxy (`http://127.0.0.1:8000`). Set to the backend origin in cross-origin deployments.

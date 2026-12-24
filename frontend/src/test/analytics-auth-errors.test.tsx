@@ -6,6 +6,7 @@ import { AppProviders } from "@/app/providers";
 import { AppRoutes } from "@/app/router";
 import { AnalyticsPage } from "@/features/analytics/AnalyticsPage";
 import { OverviewPage } from "@/features/overview/OverviewPage";
+import { WorkersHealthPage } from "@/features/workers/WorkersHealthPage";
 
 const SESSION = { operatorId: "fatima.ops", token: "test-ops-token" };
 
@@ -170,5 +171,116 @@ describe("Analytics, in-memory auth, and timeout/error states", () => {
     await waitFor(() => expect(screen.getByText("Request Timed Out")).toBeInTheDocument(), {
       timeout: 3000,
     });
+  });
+
+  it("supports 1-click reviewer demo login and blocks batch sync controls in reviewer mode", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/api/ops/auth/demo") && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            enabled: true,
+            operator_id: "reviewer.ops",
+            passcode_configured: true,
+            restricted_actions: ["POST /api/ops/workers/run-once", "POST /api/ops/outreach/run"],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/ops/auth/demo") && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            authenticated: true,
+            operator_id: "reviewer.ops",
+            role: "reviewer",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/ops/auth/session")) {
+        return new Response(JSON.stringify({ detail: "No active session" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/health")) {
+        return new Response(
+          JSON.stringify({
+            status: "ok",
+            database: "connected",
+            redis: "not_configured",
+            tms_mode: "real",
+            llm_mode: "gemini",
+            eval_api_enabled: false,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/ops/workers/status")) {
+        return new Response(
+          JSON.stringify({
+            poller_status: "IDLE",
+            last_completed_page: 2,
+            last_ndr_id: "NDR100",
+            total_events_ingested: 100,
+            last_run_completed_at: "2026-12-22T09:00:00Z",
+            last_error: null,
+            ambiguous_operations_count: 0,
+            failed_operations_count: 0,
+            eligible_reminders_count: 0,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/ops/operations")) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify(SAMPLE_METRICS), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const user = userEvent.setup();
+    render(
+      <AppProviders>
+        <MemoryRouter initialEntries={["/"]}>
+          <AppRoutes />
+        </MemoryRouter>
+      </AppProviders>,
+    );
+
+    const reviewerBtn = await screen.findByRole("button", {
+      name: /Continue as Reviewer \(Demo Mode\)/i,
+    });
+    await user.click(reviewerBtn);
+
+    await waitFor(() => expect(screen.getByText("Operations Overview")).toBeInTheDocument());
+    expect(screen.getByText(/Reviewer Demo · Batch Sync Blocked/i)).toBeInTheDocument();
+    expect(screen.getByText("reviewer.ops")).toBeInTheDocument();
+
+    render(
+      <AppProviders
+        initialSession={{
+          operatorId: "reviewer.ops",
+          token: "__cookie_session__",
+          role: "reviewer",
+        }}
+      >
+        <MemoryRouter>
+          <WorkersHealthPage />
+        </MemoryRouter>
+      </AppProviders>,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText(/Access Restricted in Reviewer Mode:/i)).toBeInTheDocument(),
+    );
+    expect(screen.getByRole("button", { name: /Sync & Outreach Now/i })).toBeDisabled();
   });
 });

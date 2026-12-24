@@ -229,3 +229,16 @@ export interface WorkerCycleRunResponse {
     still_ambiguous: number;
   };
 }
+
+export interface OpsSessionResponse {
+  authenticated: boolean;
+  operator_id: string | null;
+  role?: "operator" | "reviewer" | null;
+}
+
+export interface ReviewerDemoConfigResponse {
+  enabled: boolean;
+  operator_id: string;
+  passcode_configured: boolean;
+  restricted_actions: string[];
+}

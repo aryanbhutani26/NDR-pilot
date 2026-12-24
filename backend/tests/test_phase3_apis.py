@@ -252,3 +252,135 @@ def test_ops_httponly_cookie_session_persists_without_bearer_header(
         assert client.get("/api/ops/metrics").status_code == 401
     finally:
         app.dependency_overrides.clear()
+
+
+def test_reviewer_demo_access_and_batch_sync_restriction(
+    db_session, monkeypatch, frozen_monday_clock, sample_ndr_events
+):
+    from app.api import eval_routes, ops_routes
+    from app.core import config as config_mod
+    from app.core.database import get_db
+    from app.integrations.tms import MockFaultConfig, MockTMSClient
+
+    def build_client(enable_demo: bool, reviewer_token: str = ""):
+        test_settings = Settings(
+            app_env="test",
+            enable_eval_api=False,
+            ops_api_token="test-ops-secret-token",
+            ops_auth_secret="test-fernet-signing-secret",
+            enable_reviewer_demo=enable_demo,
+            ops_reviewer_token=reviewer_token,
+            reviewer_operator_id="reviewer.ops",
+            tms_rate_limit_per_min=500,
+        )
+        monkeypatch.setattr(config_mod, "get_settings", lambda: test_settings)
+        monkeypatch.setattr(eval_routes, "get_settings", lambda: test_settings)
+        monkeypatch.setattr(ops_routes, "get_settings", lambda: test_settings)
+
+        mock_tms = MockTMSClient(
+            events=sample_ndr_events,
+            fault_config=MockFaultConfig(rate_limit_per_min=500),
+            clock=frozen_monday_clock,
+        )
+        container = build_runtime_container(
+            settings=test_settings, clock=frozen_monday_clock, tms_adapter=mock_tms
+        )
+        app.dependency_overrides[get_db] = lambda: db_session
+        app.dependency_overrides[get_runtime_container] = lambda: container
+        return TestClient(app), container
+
+    try:
+        # 1. Disabled by default: config says enabled=False and POST /demo returns 404
+        client_disabled, _ = build_client(enable_demo=False)
+        cfg_off = client_disabled.get("/api/ops/auth/demo")
+        assert cfg_off.status_code == 200
+        assert cfg_off.json()["enabled"] is False
+        assert client_disabled.post("/api/ops/auth/demo").status_code == 404
+
+        # 2. Enabled with revocable reviewer passcode
+        client, container = build_client(
+            enable_demo=True, reviewer_token="dellivery-reviewer-2026"
+        )
+        container.tms_service.ingest_all_ndr_events(db_session, "k")
+        c1 = container.conversation_service.start_conversation(db_session, "DLVTEST1001", "k")
+
+        cfg_on = client.get("/api/ops/auth/demo")
+        assert cfg_on.status_code == 200
+        assert cfg_on.json()["enabled"] is True
+        assert cfg_on.json()["operator_id"] == "reviewer.ops"
+        assert cfg_on.json()["passcode_configured"] is True
+        assert "dellivery-reviewer-2026" not in cfg_on.text
+
+        # 1-click reviewer sign-in sets cookie with role="reviewer"
+        demo_login = client.post("/api/ops/auth/demo")
+        assert demo_login.status_code == 200
+        assert demo_login.json() == {
+            "authenticated": True,
+            "operator_id": "reviewer.ops",
+            "role": "reviewer",
+        }
+        assert client.get("/api/ops/metrics").status_code == 200
+
+        # Reviewer CAN perform human takeover, reply, and release
+        assert (
+            client.post(
+                f"/api/ops/conversations/{c1.conversation_id}/takeover",
+                json={"operator_id": "reviewer.ops"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                f"/api/ops/conversations/{c1.conversation_id}/reply",
+                json={"operator_id": "reviewer.ops", "text": "Reviewer verified reply."},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                f"/api/ops/conversations/{c1.conversation_id}/release",
+                json={"operator_id": "reviewer.ops"},
+            ).status_code
+            == 200
+        )
+
+        # Reviewer IS BLOCKED (403) from batch LLM triggers via cookie
+        w_blocked = client.post("/api/ops/workers/run-once")
+        assert w_blocked.status_code == 403
+        o_blocked = client.post("/api/ops/outreach/run", json={"dry_run": False})
+        assert o_blocked.status_code == 403
+
+        # Reviewer bearer token is also restricted to reviewer role
+        reviewer_headers = {"Authorization": "Bearer dellivery-reviewer-2026"}
+        assert client.post("/api/ops/workers/run-once", headers=reviewer_headers).status_code == 403
+        assert (
+            client.post(
+                "/api/ops/outreach/run", json={"dry_run": True}, headers=reviewer_headers
+            ).status_code
+            == 403
+        )
+
+        # Manual login form using reviewer passcode returns reviewer role
+        client.delete("/api/ops/auth/session")
+        manual_rev = client.post(
+            "/api/ops/auth/session",
+            json={"operator_id": "judge.01", "token": "dellivery-reviewer-2026"},
+        )
+        assert manual_rev.status_code == 200
+        assert manual_rev.json() == {
+            "authenticated": True,
+            "operator_id": "judge.01",
+            "role": "reviewer",
+        }
+        assert client.post("/api/ops/workers/run-once").status_code == 403
+
+        # Full OPS_API_TOKEN retains batch trigger access
+        op_headers = {"Authorization": "Bearer test-ops-secret-token"}
+        assert (
+            client.post(
+                "/api/ops/outreach/run", json={"dry_run": True}, headers=op_headers
+            ).status_code
+            == 200
+        )
+    finally:
+        app.dependency_overrides.clear()

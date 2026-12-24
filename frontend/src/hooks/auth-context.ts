@@ -3,6 +3,7 @@ import { createContext, useContext } from "react";
 export interface OperatorSession {
   operatorId: string;
   token: string;
+  role?: "operator" | "reviewer";
 }
 
 export interface AuthContextValue {
@@ -10,6 +11,7 @@ export interface AuthContextValue {
   isAuthenticated: boolean;
   isCheckingSession: boolean;
   signIn: (operatorId: string, token: string) => Promise<void>;
+  signInAsReviewer: () => Promise<void>;
   signOut: () => void;
 }
 

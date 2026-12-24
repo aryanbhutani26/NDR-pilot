@@ -3,8 +3,10 @@ import type {
   HealthResponse,
   MessageDTO,
   OpsMetricsResponse,
+  OpsSessionResponse,
   PaginatedConversationsResponse,
   PaginatedShipmentsResponse,
+  ReviewerDemoConfigResponse,
   ShipmentDetailResponse,
   ShipmentSummaryDTO,
   TmsOperationDTO,
@@ -215,7 +217,7 @@ export const opsApi = {
     }),
 
   createOpsSession: (operatorId: string, token: string) =>
-    requestJson<{ authenticated: boolean; operator_id: string | null }>(
+    requestJson<OpsSessionResponse>(
       "/api/ops/auth/session",
       {
         method: "POST",
@@ -224,13 +226,24 @@ export const opsApi = {
     ),
 
   getOpsSession: () =>
-    requestJson<{ authenticated: boolean; operator_id: string | null }>(
+    requestJson<OpsSessionResponse>(
       "/api/ops/auth/session",
     ),
 
   deleteOpsSession: () =>
-    requestJson<{ authenticated: boolean; operator_id: string | null }>(
+    requestJson<OpsSessionResponse>(
       "/api/ops/auth/session",
       { method: "DELETE" },
+    ),
+
+  getReviewerDemoConfig: () =>
+    requestJson<ReviewerDemoConfigResponse>(
+      "/api/ops/auth/demo",
+    ),
+
+  createReviewerDemoSession: () =>
+    requestJson<OpsSessionResponse>(
+      "/api/ops/auth/demo",
+      { method: "POST" },
     ),
 };

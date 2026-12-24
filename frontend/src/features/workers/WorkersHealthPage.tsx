@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Play, RefreshCw } from "lucide-react";
+import { Play, RefreshCw, ShieldAlert } from "lucide-react";
 import { Link } from "react-router-dom";
 import { ErrorState, LoadingState } from "@/components/shared/QueryStates";
 import { TmsOperationStatusBadge } from "@/components/shared/StatusBadge";
@@ -24,6 +24,7 @@ const POLLER_STATUS_TONE: Record<string, BadgeTone> = {
 export function WorkersHealthPage() {
   const { session } = useAuth();
   const token = session?.token ?? "";
+  const isReviewer = session?.role === "reviewer";
   const queryClient = useQueryClient();
   const [opStatusFilter, setOpStatusFilter] = useState<string>("AMBIGUOUS");
 
@@ -84,7 +85,12 @@ export function WorkersHealthPage() {
           <Button
             variant="primary"
             size="sm"
-            disabled={runCycleMutation.isPending}
+            disabled={isReviewer || runCycleMutation.isPending}
+            title={
+              isReviewer
+                ? "Blocked in Reviewer Demo Mode to protect live LLM quota"
+                : undefined
+            }
             onClick={() => runCycleMutation.mutate()}
           >
             <Play className="h-3.5 w-3.5" />
@@ -104,6 +110,20 @@ export function WorkersHealthPage() {
           </Button>
         </div>
       </div>
+
+      {isReviewer && (
+        <div className="flex items-start gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+          <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+          <span>
+            <strong>Access Restricted in Reviewer Mode:</strong> Batch{" "}
+            <span className="font-mono">Sync &amp; Outreach Now</span> (
+            <span className="font-mono">POST /api/ops/workers/run-once</span>) and{" "}
+            <span className="font-mono">POST /api/ops/outreach/run</span> are blocked (403) to
+            protect live Gemini/OpenAI LLM quota. Worker checkpoints, TMS ledger visibility, and
+            conversation takeover remain enabled.
+          </span>
+        </div>
+      )}
 
       {runCycleMutation.isError && (
         <div className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">

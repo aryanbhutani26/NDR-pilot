@@ -157,6 +157,9 @@ export function AppLayout() {
           </div>
 
           <div className="flex items-center gap-3">
+            {session?.role === "reviewer" ? (
+              <Badge tone="warning">Reviewer Demo · Batch Sync Blocked</Badge>
+            ) : null}
             <span className="text-xs text-slate-600">
               Operator: <strong className="text-slate-900">{session?.operatorId}</strong>
             </span>

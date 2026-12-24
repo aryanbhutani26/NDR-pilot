@@ -4,10 +4,12 @@ import hmac
 import json
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from datetime import time as dt_time
 from decimal import Decimal
 from statistics import median
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -50,6 +52,7 @@ from app.schemas.api import (
     OutreachJobDTO,
     PaginatedConversationsResponse,
     PaginatedShipmentsResponse,
+    ReviewerDemoConfigResponse,
     ShipmentDetailResponse,
     ShipmentSummaryDTO,
     TimelineEventDTO,
@@ -62,19 +65,39 @@ from app.workers.runner import run_worker_cycle
 _bearer = HTTPBearer(auto_error=False)
 OPS_SESSION_COOKIE = "ndr_ops_session"
 _SESSION_TTL_SECONDS = 86400
+OpsRole = Literal["operator", "reviewer"]
+_RESTRICTED_REVIEWER_ACTIONS = [
+    "POST /api/ops/workers/run-once",
+    "POST /api/ops/outreach/run",
+]
+
+
+@dataclass(frozen=True)
+class OpsAuthContext:
+    operator_id: str
+    role: OpsRole
 
 
 def _sign_session_cookie(
-    operator_id: str, secret: str, ttl_seconds: int = _SESSION_TTL_SECONDS
+    operator_id: str,
+    secret: str,
+    ttl_seconds: int = _SESSION_TTL_SECONDS,
+    role: OpsRole = "operator",
 ) -> str:
-    payload = {"sub": operator_id, "exp": int(time.time()) + ttl_seconds}
+    payload = {
+        "sub": operator_id,
+        "role": role,
+        "exp": int(time.time()) + ttl_seconds,
+    }
     raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
     sig = hmac.new(secret.encode("utf-8"), b64.encode("ascii"), hashlib.sha256).hexdigest()
     return f"{b64}.{sig}"
 
 
-def _verify_session_cookie(raw_cookie: str | None, secret: str) -> str | None:
+def _verify_session_cookie(
+    raw_cookie: str | None, secret: str
+) -> tuple[str, OpsRole] | None:
     if not raw_cookie or "." not in raw_cookie:
         return None
     b64, sig = raw_cookie.rsplit(".", 1)
@@ -88,11 +111,13 @@ def _verify_session_cookie(raw_cookie: str | None, secret: str) -> str | None:
         payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
         sub = str(payload.get("sub", "")).strip()
         exp = int(payload.get("exp", 0))
+        raw_role = str(payload.get("role", "operator")).strip()
+        role: OpsRole = "reviewer" if raw_role == "reviewer" else "operator"
     except Exception:
         return None
     if not sub or exp <= int(time.time()):
         return None
-    return sub
+    return sub, role
 
 
 def _is_https_request(request: Request) -> bool:
@@ -102,48 +127,91 @@ def _is_https_request(request: Request) -> bool:
     )
 
 
-def _require_ops_auth(
+def _match_token_role(candidate: str, settings) -> OpsRole | None:
+    if hmac.compare_digest(candidate, settings.ops_api_token):
+        return "operator"
+    reviewer_token = settings.ops_reviewer_token.strip()
+    if reviewer_token and hmac.compare_digest(candidate, reviewer_token):
+        return "reviewer"
+    return None
+
+
+def _resolve_ops_auth(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
-) -> None:
+) -> OpsAuthContext:
     settings = get_settings()
-    if credentials is not None and hmac.compare_digest(
-        credentials.credentials, settings.ops_api_token
-    ):
-        return
-    cookie_operator = _verify_session_cookie(
+    if credentials is not None:
+        role = _match_token_role(credentials.credentials, settings)
+        if role is not None:
+            op_id = (
+                settings.reviewer_operator_id
+                if role == "reviewer"
+                else "ops-token"
+            )
+            return OpsAuthContext(operator_id=op_id, role=role)
+    verified = _verify_session_cookie(
         request.cookies.get(OPS_SESSION_COOKIE), settings.ops_auth_secret
     )
-    if cookie_operator is not None:
-        return
+    if verified is not None:
+        sub, role = verified
+        return OpsAuthContext(operator_id=sub, role=role)
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Invalid or missing operations bearer token",
     )
 
 
+def _require_ops_auth(
+    auth: OpsAuthContext = Depends(_resolve_ops_auth),
+) -> OpsAuthContext:
+    return auth
+
+
+def _require_full_operator(
+    auth: OpsAuthContext = Depends(_resolve_ops_auth),
+) -> OpsAuthContext:
+    if auth.role != "operator":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Reviewer demo access blocks batch Sync & Outreach triggers to protect "
+                "live Gemini/OpenAI LLM quota. Sign in with the full Operations Bearer "
+                "Token to run batch jobs."
+            ),
+        )
+    return auth
+
+
 auth_router = APIRouter(prefix="/api/ops/auth", tags=["operations-auth"])
 
 
-@auth_router.post("/session", response_model=OpsSessionResponse)
+@auth_router.post(
+    "/session",
+    response_model=OpsSessionResponse,
+    response_model_exclude_none=True,
+)
 def create_ops_session(
     payload: OpsSessionLoginRequest,
     request: Request,
     response: Response,
 ) -> OpsSessionResponse:
-    """Exchange OPS_API_TOKEN once for an HttpOnly HMAC-signed session cookie."""
+    """Exchange OPS_API_TOKEN (or optional OPS_REVIEWER_TOKEN) for an HttpOnly session cookie."""
     settings = get_settings()
     clean_operator = payload.operator_id.strip()
     if not clean_operator:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Operator ID is required"
         )
-    if not hmac.compare_digest(payload.token.strip(), settings.ops_api_token):
+    role = _match_token_role(payload.token.strip(), settings)
+    if role is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid operations bearer token",
         )
-    signed = _sign_session_cookie(clean_operator, settings.ops_auth_secret)
+    signed = _sign_session_cookie(
+        clean_operator, settings.ops_auth_secret, role=role
+    )
     response.set_cookie(
         key=OPS_SESSION_COOKIE,
         value=signed,
@@ -153,28 +221,97 @@ def create_ops_session(
         secure=_is_https_request(request),
         path="/",
     )
-    return OpsSessionResponse(authenticated=True, operator_id=clean_operator)
+    return OpsSessionResponse(
+        authenticated=True,
+        operator_id=clean_operator,
+        role="reviewer" if role == "reviewer" else None,
+    )
 
 
-@auth_router.get("/session", response_model=OpsSessionResponse)
+@auth_router.get(
+    "/session",
+    response_model=OpsSessionResponse,
+    response_model_exclude_none=True,
+)
 def get_ops_session(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
 ) -> OpsSessionResponse:
     """Verify and restore an existing operator session across page refreshes."""
     settings = get_settings()
-    operator_id = _verify_session_cookie(
+    verified = _verify_session_cookie(
         request.cookies.get(OPS_SESSION_COOKIE), settings.ops_auth_secret
     )
-    if operator_id is not None:
-        return OpsSessionResponse(authenticated=True, operator_id=operator_id)
-    if credentials is not None and hmac.compare_digest(
-        credentials.credentials, settings.ops_api_token
-    ):
-        return OpsSessionResponse(authenticated=True, operator_id="ops-token")
+    if verified is not None:
+        operator_id, role = verified
+        return OpsSessionResponse(
+            authenticated=True,
+            operator_id=operator_id,
+            role="reviewer" if role == "reviewer" else None,
+        )
+    if credentials is not None:
+        role = _match_token_role(credentials.credentials, settings)
+        if role is not None:
+            return OpsSessionResponse(
+                authenticated=True,
+                operator_id=(
+                    settings.reviewer_operator_id
+                    if role == "reviewer"
+                    else "ops-token"
+                ),
+                role="reviewer" if role == "reviewer" else None,
+            )
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="No active operator session",
+    )
+
+
+@auth_router.get("/demo", response_model=ReviewerDemoConfigResponse)
+def get_reviewer_demo_config() -> ReviewerDemoConfigResponse:
+    """Public capability metadata for optional 1-click Hackathon Reviewer sign-in."""
+    settings = get_settings()
+    return ReviewerDemoConfigResponse(
+        enabled=settings.enable_reviewer_demo,
+        operator_id=settings.reviewer_operator_id,
+        passcode_configured=bool(settings.ops_reviewer_token.strip()),
+        restricted_actions=list(_RESTRICTED_REVIEWER_ACTIONS),
+    )
+
+
+@auth_router.post(
+    "/demo",
+    response_model=OpsSessionResponse,
+    response_model_exclude_none=True,
+)
+def create_reviewer_demo_session(
+    request: Request,
+    response: Response,
+) -> OpsSessionResponse:
+    """Start a scoped Reviewer Demo session cookie when ENABLE_REVIEWER_DEMO=true."""
+    settings = get_settings()
+    if not settings.enable_reviewer_demo:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Reviewer demo login is disabled",
+        )
+    operator_id = settings.reviewer_operator_id.strip() or "reviewer.ops"
+    signed = _sign_session_cookie(
+        operator_id, settings.ops_auth_secret, role="reviewer"
+    )
+    response.set_cookie(
+        key=OPS_SESSION_COOKIE,
+        value=signed,
+        max_age=_SESSION_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=_is_https_request(request),
+        path="/",
+    )
+    return OpsSessionResponse(
+        authenticated=True,
+        operator_id=operator_id,
+        role="reviewer",
     )
 
 
@@ -869,6 +1006,7 @@ def run_controlled_outreach(
     payload: OpsOutreachRunRequest,
     db: Session = Depends(get_db),
     container: RuntimeContainer = Depends(get_runtime_container),
+    _auth: OpsAuthContext = Depends(_require_full_operator),
 ) -> OpsOutreachRunResponse:
     """Guarded operations endpoint to scan/dry-run or dispatch eligible uncontacted NDRs."""
     if not payload.eligible_only:
@@ -946,6 +1084,7 @@ def list_outreach_jobs(
 def run_worker_cycle_ops(
     db: Session = Depends(get_db),
     container: RuntimeContainer = Depends(get_runtime_container),
+    _auth: OpsAuthContext = Depends(_require_full_operator),
 ) -> dict[str, object]:
     """Trigger one full poll -> outreach -> reminder -> reconciliation cycle on demand."""
     summary = run_worker_cycle(
